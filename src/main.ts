@@ -305,6 +305,65 @@ async function pickProject(inWsl = false) {
   } catch (error) { explorerMessage(`无法打开工程：${error}`, true); }
 }
 
+const projectBar = $("projects");
+projectBar.addEventListener("pointerdown", event => {
+  const target = event.target as HTMLElement;
+  if (event.button !== 0 || !event.isPrimary || target.closest(".x")) return;
+  const project = projects.find(p => p.chip.contains(target));
+  if (!project || projects.length < 2) return;
+
+  const chip = project.chip;
+  let dragging = false;
+  let marker: HTMLElement | undefined;
+  function insertionIndex(e: PointerEvent) {
+    const bar = projectBar.getBoundingClientRect();
+    if (e.clientY < bar.top || e.clientY > bar.bottom) return -1;
+    const index = projects.findIndex(p => {
+      const rect = p.chip.getBoundingClientRect();
+      return e.clientX < rect.left + rect.width / 2;
+    });
+    return index < 0 ? projects.length : index;
+  }
+  function move(e: PointerEvent) {
+    if (e.pointerId !== event.pointerId) return;
+    if (!dragging && Math.abs(e.clientX - event.clientX) < 5) return;
+    dragging = true;
+    chip.classList.add("dragging");
+    const bar = projectBar.getBoundingClientRect();
+    if (e.clientX < bar.left + 24) projectBar.scrollLeft -= 20;
+    else if (e.clientX > bar.right - 24) projectBar.scrollLeft += 20;
+    marker?.classList.remove("insert-before", "insert-after");
+    const index = insertionIndex(e);
+    marker = index < 0 ? undefined : projects[Math.min(index, projects.length - 1)]?.chip;
+    marker?.classList.add(index === projects.length ? "insert-after" : "insert-before");
+  }
+  const finish = (e: PointerEvent) => {
+    if (e.pointerId !== event.pointerId) return;
+    chip.removeEventListener("pointermove", move);
+    chip.removeEventListener("pointerup", finish);
+    chip.removeEventListener("lostpointercapture", finish);
+    chip.classList.remove("dragging");
+    marker?.classList.remove("insert-before", "insert-after");
+    if (!dragging || e.type !== "pointerup") return;
+    // The browser sends a click after pointerup, even after a captured drag.
+    const suppressClick = (click: MouseEvent) => click.stopImmediatePropagation();
+    projectBar.addEventListener("click", suppressClick, true);
+    setTimeout(() => projectBar.removeEventListener("click", suppressClick, true), 0);
+    const from = projects.indexOf(project);
+    const slot = insertionIndex(e);
+    const to = slot > from ? slot - 1 : slot;
+    if (from < 0 || to < 0 || from === to) return;
+    projects.splice(from, 1);
+    projects.splice(to, 0, project);
+    renderProjects();
+    save();
+  };
+  chip.setPointerCapture(event.pointerId);
+  chip.addEventListener("pointermove", move);
+  chip.addEventListener("pointerup", finish);
+  chip.addEventListener("lostpointercapture", finish);
+});
+
 function renderProjects() {
   const add = document.createElement("span");
   add.className = "add";
