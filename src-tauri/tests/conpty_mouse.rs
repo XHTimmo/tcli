@@ -45,6 +45,7 @@ fn fullscreen_mouse_modes_and_reports_survive_conpty() {
     });
     let deadline = Instant::now() + Duration::from_secs(15);
     let mut output = String::new();
+    let mut status_replied = false;
     let (mut cursor_replied, mut attributes_replied, mut sent) = (false, false, false);
     loop {
         let bytes = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -59,7 +60,12 @@ fn fullscreen_mouse_modes_and_reports_survive_conpty() {
             writer.write_all(b"\x1b[?1;2c").unwrap();
             attributes_replied = true;
         }
+        if !status_replied && output.contains("\x1b]7501;?") {
+            writer.write_all(b"\x1b]7501;?\x1b\\").unwrap();
+            status_replied = true;
+        }
         if !sent && output.contains("MOUSE_READY") {
+            assert!(output.contains("\x1b]7501;state=done:app=pi"), "ConPTY swallowed program status: {output:?}");
             for mode in [1049, 1000, 1002, 1003, 1004, 1006] {
                 assert!(output.contains(&format!("\x1b[?{mode}h")), "ConPTY swallowed mouse mode {mode}: {output:?}");
             }

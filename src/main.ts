@@ -61,6 +61,25 @@ function save() {
   }
 }
 
+let resultDialogs = Promise.resolve();
+function notifyResult(tab: TerminalTab, failed: boolean) {
+  const available = () => projects.includes(tab.project) && tab.project.tabs.includes(tab);
+  const viewing = () => cur?.active === tab && document.hasFocus() && !document.hidden;
+  if (viewing()) return;
+  resultDialogs = resultDialogs.then(async () => {
+    if (!available() || viewing()) return;
+    const show = await ask(`工程 ${base(tab.project.path)} 的 pi 对话${failed ? "遇到错误" : "已完成"}。`, {
+      title: "tcli · 对话提醒", okLabel: "查看结果", cancelLabel: "稍后",
+    });
+    if (show && available()) {
+      selectTab(tab);
+      const win = getCurrentWindow();
+      await win.unminimize();
+      await win.setFocus();
+    }
+  }).catch(error => explorerMessage(`无法显示对话提醒：${error}`, true));
+}
+
 async function openTab(p: Project, kind: "pi" | "shell", dir: string, saved?: Extract<SavedTab, { dir: string }>) {
   const wsl = wslLocation(dir);
   let piPath: string | null = null;
@@ -126,6 +145,25 @@ async function openTab(p: Project, kind: "pi" | "shell", dir: string, saved?: Ex
     writes = writes.then(() => tab.ready).then(() => invoke<void>("pty_write", { id, data }))
       .catch(error => explorerMessage(`终端输入失败：${error}`, true));
   };
+  if (kind === "pi") {
+    let working = false;
+    term.parser.registerOscHandler(7501, data => {
+      if (data === "?") send("\x1b]7501;?\x1b\\");
+      else {
+        const fields = data.split(":");
+        const state = fields.find(field => field.startsWith("state="))?.slice(6);
+        if (state === "clear" || state === "idle") working = false;
+        else if (fields.includes("app=pi")) {
+          if (state === "working") working = true;
+          if (state === "done" || state === "error") {
+            if (working) notifyResult(tab, state === "error");
+            working = false;
+          }
+        }
+      }
+      return true;
+    });
+  }
   term.onData(send);
   term.onBinary(data => send(Array.from(data, c => c.charCodeAt(0) & 255)));
   term.onResize(({ cols, rows }) => {
