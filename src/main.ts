@@ -21,14 +21,14 @@ const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as 
 interface TerminalTab {
   id: number; kind: "pi" | "shell"; project: Project;
   term: Terminal; fit: FitAddon; el: HTMLElement; tabEl: HTMLElement; disposeInput: () => void;
-  ready: Promise<void>; dir: string; sessionId?: string; history?: string;
+  name?: string; ready: Promise<void>; dir: string; sessionId?: string; history?: string;
 }
 interface FileTab {
   id: number; kind: "file"; project: Project;
   editor: FileEditor; el: HTMLElement; tabEl: HTMLElement;
 }
 type Tab = TerminalTab | FileTab;
-type SavedTab = { kind: "file"; path: string } | { kind: "pi" | "shell"; dir: string; sessionId?: string; history?: string };
+type SavedTab = { kind: "file"; path: string } | { kind: "pi" | "shell"; name?: string; dir: string; sessionId?: string; history?: string };
 interface SavedProject { path: string; dir: string; tabs: SavedTab[]; active: number }
 interface Project {
   pending?: SavedProject;
@@ -48,7 +48,7 @@ function save() {
   const workspaces = projects.map(p => p.pending ?? {
     path: p.path, dir: p.dir, active: p.active ? p.tabs.indexOf(p.active) : -1,
     tabs: p.tabs.map(t => t.kind === "file" ? { kind: t.kind, path: t.editor.path } :
-      { kind: t.kind, dir: t.dir, sessionId: t.sessionId, history: t.history }),
+      { kind: t.kind, name: t.name, dir: t.dir, sessionId: t.sessionId, history: t.history }),
   });
   const serialized = () => JSON.stringify({ workspaces, cur: cur?.path });
   try { localStorage.setItem(STORE, serialized()); }
@@ -121,16 +121,40 @@ async function openTab(p: Project, kind: "pi" | "shell", dir: string, saved?: Ex
   tabEl.className = "tab";
   const t = document.createElement("span");
   t.className = "t";
-  t.textContent = (kind === "pi" ? "π " : "› ") + (dir === p.path ? "" : base(dir));
-  t.title = dir;
-  if (dir === p.path) t.textContent += kind === "pi" ? "pi" : "shell";
+  const defaultName = dir === p.path ? kind : base(dir);
   const x = document.createElement("span");
   x.className = "x";
   x.textContent = "×";
-  tabEl.append(t, x);
+  const indicator = document.createElement("span");
+  indicator.className = "running-indicator";
+  indicator.title = kind === "pi" ? "pi 正在执行任务" : "Shell 进程运行中";
+  tabEl.append(indicator, t, x);
   const disposeInput = attachTerminalInput(term, el, kind, message => explorerMessage(message, true));
   const sessionId = kind === "pi" ? saved?.sessionId ?? crypto.randomUUID() : undefined;
-  const tab: TerminalTab = { id, kind, project: p, dir, sessionId, history: saved?.history, term, fit, el, tabEl, disposeInput, ready: Promise.resolve() };
+  const tab: TerminalTab = { id, kind, project: p, dir, name: saved?.name, sessionId, history: saved?.history, term, fit, el, tabEl, disposeInput, ready: Promise.resolve() };
+  const updateTitle = () => {
+    const name = tab.name || defaultName;
+    t.textContent = (kind === "pi" ? "π " : "› ") + name;
+    t.title = `${name}\n${dir}\n右键重命名`;
+  };
+  updateTitle();
+  tabEl.oncontextmenu = event => {
+    event.preventDefault();
+    const dialog = $<HTMLDialogElement>("rename-tab");
+    const input = $<HTMLInputElement>("tab-name");
+    dialog.returnValue = "";
+    input.value = tab.name ?? defaultName;
+    dialog.onclose = () => {
+      if (dialog.returnValue === "save") {
+        tab.name = input.value.trim() || undefined;
+        updateTitle();
+        save();
+      }
+      dialog.onclose = null;
+    };
+    dialog.showModal();
+    input.select();
+  };
   if (tab.history) term.write(tab.history + "\r\n── 上次终端输出结束 ──\r\n");
   tabEl.onclick = () => selectTab(tab);
   x.onclick = (ev) => { ev.stopPropagation(); void closeTab(tab); };
@@ -138,7 +162,14 @@ async function openTab(p: Project, kind: "pi" | "shell", dir: string, saved?: Ex
   if (cur === p) selectTab(tab);
 
   const onData = new Channel<ArrayBuffer>();
-  onData.onmessage = (buf) => term.write(new Uint8Array(buf));
+  let ended = false;
+  onData.onmessage = buf => {
+    if (buf.byteLength) term.write(new Uint8Array(buf));
+    else {
+      ended = true;
+      tabEl.classList.remove("running");
+    }
+  };
   let writes = Promise.resolve();
   const send = (data: string | number[]) => {
     // Serialize IPC writes so paste, keystrokes and terminal replies retain their order.
@@ -160,6 +191,7 @@ async function openTab(p: Project, kind: "pi" | "shell", dir: string, saved?: Ex
             working = false;
           }
         }
+        tabEl.classList.toggle("running", working && !ended);
       }
       return true;
     });
@@ -173,6 +205,7 @@ async function openTab(p: Project, kind: "pi" | "shell", dir: string, saved?: Ex
   tab.ready = invoke<void>("pty_spawn", { id, kind, cols: term.cols, rows: term.rows, cwd: dir, piPath, wsl, sessionId: wsl && sessionId ? wslLocation(sessionId)?.path ?? sessionId : sessionId, onData });
   try {
     await tab.ready;
+    if (kind === "shell" && !ended) tabEl.classList.add("running");
   } catch (error) {
     disposeInput();
     term.dispose();
@@ -343,37 +376,39 @@ async function pickProject(inWsl = false) {
   } catch (error) { explorerMessage(`无法打开工程：${error}`, true); }
 }
 
-const projectBar = $("projects");
-projectBar.addEventListener("pointerdown", event => {
+$("cancel-tab-name").onclick = () => $<HTMLDialogElement>("rename-tab").close();
+function enableTabSorting<T>(bar: HTMLElement, items: () => T[], element: (item: T) => HTMLElement, render: () => void) {
+bar.addEventListener("pointerdown", event => {
+  const entries = items();
   const target = event.target as HTMLElement;
   if (event.button !== 0 || !event.isPrimary || target.closest(".x")) return;
-  const project = projects.find(p => p.chip.contains(target));
-  if (!project || projects.length < 2) return;
+  const item = entries.find(entry => element(entry).contains(target));
+  if (!item || entries.length < 2) return;
 
-  const chip = project.chip;
+  const chip = element(item);
   let dragging = false;
   let marker: HTMLElement | undefined;
   function insertionIndex(e: PointerEvent) {
-    const bar = projectBar.getBoundingClientRect();
-    if (e.clientY < bar.top || e.clientY > bar.bottom) return -1;
-    const index = projects.findIndex(p => {
-      const rect = p.chip.getBoundingClientRect();
+    const bounds = bar.getBoundingClientRect();
+    if (e.clientY < bounds.top || e.clientY > bounds.bottom) return -1;
+    const index = entries.findIndex(entry => {
+      const rect = element(entry).getBoundingClientRect();
       return e.clientX < rect.left + rect.width / 2;
     });
-    return index < 0 ? projects.length : index;
+    return index < 0 ? entries.length : index;
   }
   function move(e: PointerEvent) {
     if (e.pointerId !== event.pointerId) return;
     if (!dragging && Math.abs(e.clientX - event.clientX) < 5) return;
     dragging = true;
     chip.classList.add("dragging");
-    const bar = projectBar.getBoundingClientRect();
-    if (e.clientX < bar.left + 24) projectBar.scrollLeft -= 20;
-    else if (e.clientX > bar.right - 24) projectBar.scrollLeft += 20;
+    const bounds = bar.getBoundingClientRect();
+    if (e.clientX < bounds.left + 24) bar.scrollLeft -= 20;
+    else if (e.clientX > bounds.right - 24) bar.scrollLeft += 20;
     marker?.classList.remove("insert-before", "insert-after");
     const index = insertionIndex(e);
-    marker = index < 0 ? undefined : projects[Math.min(index, projects.length - 1)]?.chip;
-    marker?.classList.add(index === projects.length ? "insert-after" : "insert-before");
+    marker = index < 0 ? undefined : element(entries[Math.min(index, entries.length - 1)]);
+    marker?.classList.add(index === entries.length ? "insert-after" : "insert-before");
   }
   const finish = (e: PointerEvent) => {
     if (e.pointerId !== event.pointerId) return;
@@ -385,15 +420,16 @@ projectBar.addEventListener("pointerdown", event => {
     if (!dragging || e.type !== "pointerup") return;
     // The browser sends a click after pointerup, even after a captured drag.
     const suppressClick = (click: MouseEvent) => click.stopImmediatePropagation();
-    projectBar.addEventListener("click", suppressClick, true);
-    setTimeout(() => projectBar.removeEventListener("click", suppressClick, true), 0);
-    const from = projects.indexOf(project);
+    bar.addEventListener("click", suppressClick, true);
+    setTimeout(() => bar.removeEventListener("click", suppressClick, true), 0);
+    if (entries !== items()) return;
+    const from = entries.indexOf(item);
     const slot = insertionIndex(e);
     const to = slot > from ? slot - 1 : slot;
     if (from < 0 || to < 0 || from === to) return;
-    projects.splice(from, 1);
-    projects.splice(to, 0, project);
-    renderProjects();
+    entries.splice(from, 1);
+    entries.splice(to, 0, item);
+    render();
     save();
   };
   chip.setPointerCapture(event.pointerId);
@@ -401,6 +437,9 @@ projectBar.addEventListener("pointerdown", event => {
   chip.addEventListener("pointerup", finish);
   chip.addEventListener("lostpointercapture", finish);
 });
+}
+enableTabSorting($("projects"), () => projects, p => p.chip, renderProjects);
+enableTabSorting($("tabs"), () => cur?.tabs ?? [], tab => tab.tabEl, renderTabs);
 
 function renderProjects() {
   const add = document.createElement("span");

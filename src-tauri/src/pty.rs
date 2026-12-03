@@ -95,6 +95,8 @@ pub fn pty_spawn(
                 break;
             }
         }
+        // A final empty frame marks EOF after all terminal output.
+        let _ = on_data.send(InvokeResponseBody::Raw(Vec::new()));
     });
 
     Ok(())

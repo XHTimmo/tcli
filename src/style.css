@@ -118,11 +118,15 @@ header.sub { border-top: 1px solid var(--line); }
 .row .n { text-align: right; }
 #projects { background: #1c1f26; font-size: 13px; }
 #projects .tab { display: flex; align-items: center; gap: 10px; min-height: 36px; max-width: 240px; padding: 6px 12px; flex: none; cursor: pointer; white-space: nowrap; border-right: 1px solid var(--line); color: var(--dim); }
-#projects .tab { position: relative; user-select: none; touch-action: pan-y; }
-#projects .tab.dragging { cursor: grabbing; }
-#projects .tab.insert-before::before, #projects .tab.insert-after::after { content: ""; position: absolute; inset-block: 2px; width: 2px; background: var(--accent); pointer-events: none; }
-#projects .tab.insert-before::before { left: 0; }
-#projects .tab.insert-after::after { right: 0; }
+.running-indicator { display: none; flex: none; width: 7px; height: 7px; border-radius: 50%; background: #79cf8a; }
+.tab.running .running-indicator { display: inline-block; animation: running-pulse 1.6s ease-in-out infinite alternate; }
+@keyframes running-pulse { from { opacity: .4; } to { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .tab.running .running-indicator { animation: none; } }
+:is(#projects, #tabs) .tab { position: relative; user-select: none; touch-action: pan-y; }
+:is(#projects, #tabs) .tab.dragging { cursor: grabbing; }
+:is(#projects, #tabs) .tab.insert-before::before, :is(#projects, #tabs) .tab.insert-after::after { content: ""; position: absolute; inset-block: 2px; width: 2px; background: var(--accent); pointer-events: none; }
+:is(#projects, #tabs) .tab.insert-before::before { left: 0; }
+:is(#projects, #tabs) .tab.insert-after::after { right: 0; }
 #projects .tab .t { overflow: hidden; text-overflow: ellipsis; }
 #projects .tab:hover, #projects .add:hover { background: #20242c; }
 #projects .tab.on { color: var(--fg); background: #20242c; box-shadow: inset 0 -2px #e5c07b; }

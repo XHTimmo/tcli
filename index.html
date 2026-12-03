@@ -18,6 +18,17 @@
       <nav id="tabs"></nav>
       <div id="terms"></div>
     </main>
+    <dialog id="rename-tab" class="save-dialog" aria-labelledby="rename-tab-label">
+      <form method="dialog">
+        <h3><label id="rename-tab-label" for="tab-name">重命名终端标签</label></h3>
+        <input id="tab-name" type="text" autocomplete="off" aria-describedby="tab-name-hint" />
+        <p id="tab-name-hint" class="dim">留空可恢复默认名称。</p>
+        <div class="dialog-actions">
+          <button type="button" id="cancel-tab-name">取消</button>
+          <button class="primary" value="save">保存</button>
+        </div>
+      </form>
+    </dialog>
     <aside id="side">
       <section id="procs-box">
         <header>系统 <small id="uptime"></small></header>
