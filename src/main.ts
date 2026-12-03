@@ -61,6 +61,16 @@ function save() {
   }
 }
 
+function updateProjectRunning(project: Project) {
+  const running = project.tabs.some(tab => tab.kind !== "file" && tab.tabEl.classList.contains("running"));
+  project.chip.classList.toggle("running", running);
+}
+
+function setTerminalRunning(tab: TerminalTab, running: boolean) {
+  tab.tabEl.classList.toggle("running", running);
+  updateProjectRunning(tab.project);
+}
+
 let resultDialogs = Promise.resolve();
 function notifyResult(tab: TerminalTab, failed: boolean) {
   const available = () => projects.includes(tab.project) && tab.project.tabs.includes(tab);
@@ -167,7 +177,7 @@ async function openTab(p: Project, kind: "pi" | "shell", dir: string, saved?: Ex
     if (buf.byteLength) term.write(new Uint8Array(buf));
     else {
       ended = true;
-      tabEl.classList.remove("running");
+      setTerminalRunning(tab, false);
     }
   };
   let writes = Promise.resolve();
@@ -191,7 +201,7 @@ async function openTab(p: Project, kind: "pi" | "shell", dir: string, saved?: Ex
             working = false;
           }
         }
-        tabEl.classList.toggle("running", working && !ended);
+        setTerminalRunning(tab, working && !ended);
       }
       return true;
     });
@@ -205,12 +215,13 @@ async function openTab(p: Project, kind: "pi" | "shell", dir: string, saved?: Ex
   tab.ready = invoke<void>("pty_spawn", { id, kind, cols: term.cols, rows: term.rows, cwd: dir, piPath, wsl, sessionId: wsl && sessionId ? wslLocation(sessionId)?.path ?? sessionId : sessionId, onData });
   try {
     await tab.ready;
-    if (kind === "shell" && !ended) tabEl.classList.add("running");
+    if (kind === "shell" && !ended) setTerminalRunning(tab, true);
   } catch (error) {
     disposeInput();
     term.dispose();
     el.remove();
     p.tabs = p.tabs.filter(t => t !== tab);
+    updateProjectRunning(p);
     if (p.active === tab) p.active = p.tabs.at(-1) ?? null;
     showActive();
     explorerMessage(`无法启动 ${kind}：${error}。可在设置中检查 pi 路径。`, true);
@@ -267,6 +278,7 @@ async function closeTab(tab: Tab) {
     const i = p.tabs.indexOf(tab);
     if (i < 0) return; // A failed spawn may already have removed this tab.
     p.tabs.splice(i, 1);
+    updateProjectRunning(p);
     if (p.active === tab) p.active = p.tabs[Math.min(i, p.tabs.length - 1)] ?? null;
     showActive();
   } finally { closing = false; }
@@ -450,6 +462,10 @@ function renderProjects() {
   for (const p of projects) {
     const c = p.chip;
     c.className = "tab" + (p === cur ? " on" : "");
+    updateProjectRunning(p);
+    const indicator = document.createElement("span");
+    indicator.className = "running-indicator";
+    indicator.title = "工程中有终端正在运行";
     const t = document.createElement("span");
     t.className = "t";
     t.textContent = base(p.path);
@@ -458,7 +474,7 @@ function renderProjects() {
     x.className = "x";
     x.textContent = "×";
     x.onclick = (ev) => { ev.stopPropagation(); void closeProject(p); };
-    c.replaceChildren(t, x);
+    c.replaceChildren(indicator, t, x);
     c.onclick = () => void switchProject(p);
   }
   const nav = $("projects");
@@ -528,7 +544,13 @@ window.addEventListener("keydown", (ev) => {
   else if (matchesShortcut(ev, "openProject")) run = () => { void pickProject(); };
   else if (matchesShortcut(ev, "newPi") && p) run = () => { void openTab(p, "pi", cwd || p.path); };
   else if (matchesShortcut(ev, "newShell") && p) run = () => { void openTab(p, "shell", cwd || p.path); };
-  else if (matchesShortcut(ev, "closeTab") && p?.active) run = () => { void closeTab(p.active!); };
+  else if (matchesShortcut(ev, "closeTab") && p) {
+    const tab = p.active;
+    run = () => {
+      if (tab) void closeTab(tab);
+      else if (!p.tabs.length && !p.restoring) void closeProject(p);
+    };
+  }
   else if (matchesShortcut(ev, "saveFile") && p?.active?.kind === "file") {
     const editor = p.active.editor;
     run = () => { void editor.save(); };

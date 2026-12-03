@@ -1,10 +1,10 @@
 import { configurePi } from "./pi";
 
 export const shortcutActions = [
-  { id: "openProject", label: "打开工程", defaultKey: "Ctrl+Shift+O" },
+  { id: "openProject", label: "打开工程", defaultKey: "Ctrl+O" },
   { id: "newPi", label: "新建 pi 终端", defaultKey: "Ctrl+Shift+T" },
   { id: "newShell", label: "新建 shell 终端", defaultKey: "" },
-  { id: "closeTab", label: "关闭当前标签", defaultKey: "Ctrl+Shift+W" },
+  { id: "closeTab", label: "关闭当前标签或空工程", defaultKey: "Ctrl+W" },
   { id: "nextTab", label: "切换到下一个标签", defaultKey: "Ctrl+Shift+Tab" },
   { id: "saveFile", label: "保存文件", defaultKey: "Ctrl+S" },
   { id: "openExplorer", label: "在资源管理器中打开当前目录", defaultKey: "" },
@@ -21,10 +21,19 @@ export function explorerMode(): "list" | "tree" {
 const defaults = () => Object.fromEntries(shortcutActions.map(a => [a.id, a.defaultKey])) as Bindings;
 let bindings = defaults();
 try {
-  const saved = JSON.parse(localStorage.getItem(storageKey) || "{}");
+  const stored = JSON.parse(localStorage.getItem(storageKey) || "{}");
+  const saved = stored?.version === 2 ? stored.bindings : stored;
   if (saved && typeof saved === "object") {
     for (const action of shortcutActions) {
       if (typeof saved[action.id] === "string") bindings[action.id] = saved[action.id];
+    }
+    // Older versions saved every binding, including the defaults.
+    if (stored.version !== 2) {
+      const currentDefaults = defaults();
+      for (const [action, previous] of [["openProject", "Ctrl+Shift+O"], ["closeTab", "Ctrl+Shift+W"]] as const) {
+        const next = currentDefaults[action];
+        if (bindings[action] === previous && !Object.values(bindings).includes(next)) bindings[action] = next;
+      }
     }
   }
 } catch { /* Keep defaults if settings are unavailable. */ }
@@ -124,7 +133,7 @@ export function openSettings() {
     }
     const modeChanged = browserMode.value !== explorerMode();
     try {
-      localStorage.setItem(storageKey, JSON.stringify(draft));
+      localStorage.setItem(storageKey, JSON.stringify({ version: 2, bindings: draft }));
       localStorage.setItem(explorerModeKey, browserMode.value);
     }
     catch { message.textContent = "无法保存设置，请检查本机存储是否可用。"; return; }
