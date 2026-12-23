@@ -16,6 +16,7 @@ export class FileTree {
     private expanded: Set<string>,
     private open: (path: string, alt: boolean) => void,
     private error: (message: string) => void,
+    private remote?: string,
   ) {}
 
   dispose() { this.disposed = true; }
@@ -27,10 +28,10 @@ export class FileTree {
     await this.restore(this.roots);
   }
   private async read(path: string, parent?: Node): Promise<Node[]> {
-    const entries = await invoke<Entry[]>("list_dir", { path });
+    const entries = await invoke<Entry[]>(this.remote ? "remote_list" : "list_dir", { remote: this.remote, path });
     if (this.disposed) return [];
     return entries.map(entry => {
-      const node = { ...entry, path: join(path, entry.name), parent };
+      const node = { ...entry, path: this.remote ? path.replace(/\/$/, "") + "/" + entry.name : join(path, entry.name), parent };
       this.nodes.set(node.path, node);
       return node;
     });

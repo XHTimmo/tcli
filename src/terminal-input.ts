@@ -2,12 +2,13 @@ import type { Terminal } from "@xterm/xterm";
 import { readText, writeText } from "@tauri-apps/plugin-clipboard-manager";
 
 /** Keep clipboard gestures out of both the WebView and the application's mouse protocol. */
-export function attachTerminalInput(term: Terminal, el: HTMLElement, kind: "pi" | "shell", report: (message: string) => void) {
+export function attachTerminalInput(term: Terminal, el: HTMLElement, kind: "pi" | "shell" | "ssh", report: (message: string) => void) {
   const events = new AbortController();
   let disposed = false;
   // Pi may use OSC 52 when it inherits WT_SESSION or runs through SSH.
   // Support writes only; clipboard queries must never expose local clipboard contents.
   const clipboard = term.parser.registerOscHandler(52, data => {
+    if (kind === "ssh") return true; // Remote output must not overwrite the local clipboard.
     const separator = data.indexOf(";");
     if (separator < 0) return true;
     const encoded = data.slice(separator + 1);

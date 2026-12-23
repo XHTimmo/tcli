@@ -39,6 +39,12 @@ button:focus-visible, input:focus-visible, #files li:focus-visible { outline: 1p
 .editor-toolbar button[hidden] { display: none; }
 .editor-path { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; }
 .editor-body { flex: 1; min-height: 0; overflow: auto; }
+.pdf-reader { height: 100%; display: flex; flex-direction: column; }
+.pdf-controls { flex-wrap: wrap; }
+.pdf-controls input { width: 5em; }
+.pdf-reader [role=status]:not(:empty) { padding: 4px 10px; }
+.pdf-viewport { flex: 1; min-height: 0; overflow: auto; scrollbar-gutter: stable; }
+.pdf-viewport canvas { display: block; margin-inline: auto; }
 .editor-body .cm-editor { height: 100%; font-size: 13px; background: var(--bg); }
 .editor-body .cm-scroller { overflow: auto; font-family: "Cascadia Mono", Consolas, monospace; }
 .editor-body .cm-gutters { background: #1c1f26; }
@@ -62,6 +68,11 @@ button:focus-visible, input:focus-visible, #files li:focus-visible { outline: 1p
 .shortcut-fields { display: grid; gap: 10px; }
 .shortcut-fields label { display: flex; justify-content: space-between; align-items: center; gap: 16px; }
 .shortcut-fields input { width: 190px; max-width: 50%; padding: 7px 9px; background: var(--bg); color: var(--fg); border: 1px solid var(--line); border-radius: 4px; font: inherit; cursor: pointer; }
+#ssh-dialog { width: min(430px, 90vw); }
+#ssh-dialog label { display: block; margin: 12px 0 5px; }
+#ssh-dialog input, #ssh-answer { width: 100%; min-width: 0; padding: 7px 9px; background: var(--bg); color: var(--fg); border: 1px solid var(--line); border-radius: 4px; font: inherit; }
+.ssh-key { display: flex; gap: 6px; }
+.ssh-key button { flex: none; }
 .save-dialog::backdrop { background: #0009; }
 .save-dialog h3 { margin-top: 0; }
 .save-dialog p { overflow-wrap: anywhere; max-height: 30vh; overflow-y: auto; }

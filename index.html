@@ -18,6 +18,41 @@
       <nav id="tabs"></nav>
       <div id="terms"></div>
     </main>
+    <dialog id="ssh-dialog" class="save-dialog" aria-labelledby="ssh-title">
+      <form method="dialog" autocomplete="off">
+        <h3 id="ssh-title">新建 SSH 连接</h3>
+        <label for="ssh-destination">主机或 SSH 配置别名</label>
+        <input id="ssh-destination" required pattern="\S+" placeholder="user@host 或 dev-box" autofocus />
+        <label for="ssh-port">端口</label>
+        <input id="ssh-port" type="number" min="1" max="65535" placeholder="使用 SSH 配置，默认 22" />
+        <label for="ssh-identity">私钥文件</label>
+        <div class="ssh-key">
+          <input id="ssh-identity" readonly placeholder="使用默认身份" />
+          <button type="button" id="ssh-browse">选择…</button>
+          <button type="button" id="ssh-clear">清除</button>
+        </div>
+        <div id="ssh-root-field" hidden>
+          <label for="ssh-root">远端工程目录</label>
+          <input id="ssh-root" placeholder="~/project，留空打开主目录" />
+        </div>
+        <p class="dim" id="ssh-hint"></p>
+        <div class="dialog-actions">
+          <button type="button" id="ssh-cancel">取消</button>
+          <button class="primary" value="connect">连接</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="ssh-auth" class="save-dialog" aria-labelledby="ssh-auth-title">
+      <form method="dialog" autocomplete="off">
+        <h3 id="ssh-auth-title">SSH 身份验证</h3>
+        <p id="ssh-question" style="white-space: pre-wrap"></p>
+        <input id="ssh-answer" type="password" autocomplete="off" aria-labelledby="ssh-question" autofocus />
+        <div class="dialog-actions">
+          <button type="button" id="ssh-abort">取消</button>
+          <button class="primary" value="submit">确认</button>
+        </div>
+      </form>
+    </dialog>
     <dialog id="rename-tab" class="save-dialog" aria-labelledby="rename-tab-label">
       <form method="dialog">
         <h3><label id="rename-tab-label" for="tab-name">重命名终端标签</label></h3>

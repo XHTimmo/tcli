@@ -12,7 +12,7 @@ pub struct Pty {
     child: Box<dyn portable_pty::Child + Send + Sync>,
 }
 
-/// Start `pi` (kind = "pi") or a plain shell (kind = "shell") in a new pty keyed by `id`,
+/// Start pi, a local shell or OpenSSH in a new pty keyed by `id`,
 /// and stream its raw output bytes to the frontend.
 #[tauri::command]
 pub fn pty_spawn(
@@ -23,6 +23,7 @@ pub fn pty_spawn(
     rows: u16,
     cwd: Option<String>,
     wsl: Option<crate::wsl::Location>,
+    ssh: Option<crate::ssh::SshOptions>,
     pi_path: Option<String>,
     session_id: Option<String>,
     on_data: Channel<InvokeResponseBody>,
@@ -34,6 +35,7 @@ pub fn pty_spawn(
         .map_err(err)?;
 
     let mut cmd = match (kind.as_str(), cfg!(windows), &wsl) {
+        ("ssh", _, _) => ssh.ok_or("缺少 SSH 连接参数")?.terminal(cwd.as_deref())?,
         (_, true, Some(location)) => location.command(&kind, session_id.as_deref()),
         ("shell", true, None) => {
             let mut c = CommandBuilder::new("powershell.exe");
@@ -69,7 +71,7 @@ pub fn pty_spawn(
             c
         }
     };
-    if let Some(dir) = cwd.filter(|d| !d.is_empty() && wsl.is_none()) {
+    if let Some(dir) = cwd.filter(|d| kind != "ssh" && !d.is_empty() && wsl.is_none()) {
         cmd.cwd(dir);
     }
     cmd.env("TERM", "xterm-256color");

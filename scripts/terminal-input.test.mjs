@@ -112,6 +112,15 @@ test("delayed paste does not steal focus or write to a disposed tab", async () =
   readClipboard = async () => "第一行\n第二行";
 });
 
+test("SSH ignores remote OSC 52 clipboard writes", async () => {
+  const ssh = setup("ssh");
+  const count = copied.length;
+  ssh.osc("c;" + Buffer.from("remote").toString("base64"));
+  await tick();
+  assert.equal(copied.length, count);
+  ssh.dispose();
+});
+
 test("OSC 52 decodes UTF-8 and ignores read requests", async () => {
   const pi = setup();
   pi.osc("c;" + Buffer.from("中文回复").toString("base64"));

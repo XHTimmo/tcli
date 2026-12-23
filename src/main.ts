@@ -18,8 +18,9 @@ import "@xterm/xterm/css/xterm.css";
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 
 // ---- projects: a folder with terminal and file tabs ----
+interface SshOptions { destination: string; port?: number; identity?: string }
 interface TerminalTab {
-  id: number; kind: "pi" | "shell"; project: Project;
+  id: number; kind: "pi" | "shell" | "ssh"; project: Project;
   term: Terminal; fit: FitAddon; el: HTMLElement; tabEl: HTMLElement; disposeInput: () => void;
   name?: string; ready: Promise<void>; dir: string; sessionId?: string; history?: string;
 }
@@ -31,6 +32,8 @@ type Tab = TerminalTab | FileTab;
 type SavedTab = { kind: "file"; path: string } | { kind: "pi" | "shell"; name?: string; dir: string; sessionId?: string; history?: string };
 interface SavedProject { path: string; dir: string; tabs: SavedTab[]; active: number }
 interface Project {
+  remote?: string;
+  ssh?: SshOptions;
   pending?: SavedProject;
   restoring?: boolean;
   path: string; tabs: Tab[]; active: Tab | null;
@@ -45,12 +48,19 @@ const base = (p: string) => p.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || p;
 const STORE = "tcli.projects";
 
 function save() {
-  const workspaces = projects.map(p => p.pending ?? {
-    path: p.path, dir: p.dir, active: p.active ? p.tabs.indexOf(p.active) : -1,
-    tabs: p.tabs.map(t => t.kind === "file" ? { kind: t.kind, path: t.editor.path } :
-      { kind: t.kind, name: t.name, dir: t.dir, sessionId: t.sessionId, history: t.history }),
+  const workspaces = projects.filter(p => !p.remote).map(p => {
+    if (p.pending) return p.pending;
+    const tabs: SavedTab[] = [];
+    let active = -1;
+    for (const t of p.tabs) {
+      if (t.kind === "ssh") continue;
+      if (t === p.active) active = tabs.length;
+      tabs.push(t.kind === "file" ? { kind: t.kind, path: t.editor.path } :
+        { kind: t.kind, name: t.name, dir: t.dir, sessionId: t.sessionId, history: t.history });
+    }
+    return { path: p.path, dir: p.dir, active, tabs };
   });
-  const serialized = () => JSON.stringify({ workspaces, cur: cur?.path });
+  const serialized = () => JSON.stringify({ workspaces, cur: cur?.remote ? undefined : cur?.path });
   try { localStorage.setItem(STORE, serialized()); }
   catch (error) {
     for (const workspace of workspaces) for (const tab of workspace.tabs) {
@@ -90,8 +100,8 @@ function notifyResult(tab: TerminalTab, failed: boolean) {
   }).catch(error => explorerMessage(`无法显示对话提醒：${error}`, true));
 }
 
-async function openTab(p: Project, kind: "pi" | "shell", dir: string, saved?: Extract<SavedTab, { dir: string }>) {
-  const wsl = wslLocation(dir);
+async function openTab(p: Project, kind: TerminalTab["kind"], dir: string, saved?: Extract<SavedTab, { dir: string }>, ssh?: SshOptions) {
+  const wsl = kind === "ssh" ? null : wslLocation(dir);
   let piPath: string | null = null;
   try {
     if (kind === "pi" && !wsl) {
@@ -131,21 +141,21 @@ async function openTab(p: Project, kind: "pi" | "shell", dir: string, saved?: Ex
   tabEl.className = "tab";
   const t = document.createElement("span");
   t.className = "t";
-  const defaultName = dir === p.path ? kind : base(dir);
+  const defaultName = ssh ? ssh.destination + (ssh.port ? ` · ${ssh.port}` : "") : dir === p.path ? kind : base(dir);
   const x = document.createElement("span");
   x.className = "x";
   x.textContent = "×";
   const indicator = document.createElement("span");
   indicator.className = "running-indicator";
-  indicator.title = kind === "pi" ? "pi 正在执行任务" : "Shell 进程运行中";
+  indicator.title = ssh ? "SSH 进程运行中" : kind === "pi" ? "pi 正在执行任务" : "Shell 进程运行中";
   tabEl.append(indicator, t, x);
   const disposeInput = attachTerminalInput(term, el, kind, message => explorerMessage(message, true));
   const sessionId = kind === "pi" ? saved?.sessionId ?? crypto.randomUUID() : undefined;
   const tab: TerminalTab = { id, kind, project: p, dir, name: saved?.name, sessionId, history: saved?.history, term, fit, el, tabEl, disposeInput, ready: Promise.resolve() };
   const updateTitle = () => {
     const name = tab.name || defaultName;
-    t.textContent = (kind === "pi" ? "π " : "› ") + name;
-    t.title = `${name}\n${dir}\n右键重命名`;
+    t.textContent = (ssh ? "SSH " : kind === "pi" ? "π " : "› ") + name;
+    t.title = `${name}\n${ssh ? defaultName : dir}\n右键重命名`;
   };
   updateTitle();
   tabEl.oncontextmenu = event => {
@@ -177,11 +187,13 @@ async function openTab(p: Project, kind: "pi" | "shell", dir: string, saved?: Ex
     if (buf.byteLength) term.write(new Uint8Array(buf));
     else {
       ended = true;
+      if (ssh) term.writeln("\r\n── SSH 已结束，点击 + SSH 可重新连接 ──");
       setTerminalRunning(tab, false);
     }
   };
   let writes = Promise.resolve();
   const send = (data: string | number[]) => {
+    if (ssh && ended) return;
     // Serialize IPC writes so paste, keystrokes and terminal replies retain their order.
     writes = writes.then(() => tab.ready).then(() => invoke<void>("pty_write", { id, data }))
       .catch(error => explorerMessage(`终端输入失败：${error}`, true));
@@ -209,13 +221,14 @@ async function openTab(p: Project, kind: "pi" | "shell", dir: string, saved?: Ex
   term.onData(send);
   term.onBinary(data => send(Array.from(data, c => c.charCodeAt(0) & 255)));
   term.onResize(({ cols, rows }) => {
+    if (ssh && ended) return;
     void tab.ready.then(() => invoke("pty_resize", { id, cols, rows }))
       .catch(error => explorerMessage(`终端尺寸更新失败：${error}`, true));
   });
-  tab.ready = invoke<void>("pty_spawn", { id, kind, cols: term.cols, rows: term.rows, cwd: dir, piPath, wsl, sessionId: wsl && sessionId ? wslLocation(sessionId)?.path ?? sessionId : sessionId, onData });
+  tab.ready = invoke<void>("pty_spawn", { id, kind, cols: term.cols, rows: term.rows, cwd: ssh && !p.remote ? null : dir, piPath, wsl, ssh, sessionId: wsl && sessionId ? wslLocation(sessionId)?.path ?? sessionId : sessionId, onData });
   try {
     await tab.ready;
-    if (kind === "shell" && !ended) setTerminalRunning(tab, true);
+    if (kind !== "pi" && !ended) setTerminalRunning(tab, true);
   } catch (error) {
     disposeInput();
     term.dispose();
@@ -224,7 +237,7 @@ async function openTab(p: Project, kind: "pi" | "shell", dir: string, saved?: Ex
     updateProjectRunning(p);
     if (p.active === tab) p.active = p.tabs.at(-1) ?? null;
     showActive();
-    explorerMessage(`无法启动 ${kind}：${error}。可在设置中检查 pi 路径。`, true);
+    explorerMessage(ssh ? `无法启动 SSH：${error}。请检查系统 OpenSSH 客户端和连接参数。` : `无法启动 ${kind}：${error}。可在设置中检查 pi 路径。`, true);
     return;
   }
   return tab;
@@ -291,7 +304,7 @@ async function openFile(path: string, project = cur) {
   explorerMessage("正在读取文件…");
   try {
     const [doc, { FileEditor }] = await Promise.all([
-      invoke<FileDocument>("read_file", { path }), import("./editor"),
+      invoke<FileDocument>(project.remote ? "remote_read" : "read_file", { remote: project.remote, path }), import("./editor"),
     ]);
     if (!projects.includes(project)) return;
     const existing = project.tabs.find(tab => tab.kind === "file" && tab.editor.path === doc.path);
@@ -309,7 +322,7 @@ async function openFile(path: string, project = cur) {
       title.textContent = `${editor?.dirty ? "● " : ""}${base(doc.path)}`;
       tabEl.classList.toggle("dirty", editor?.dirty ?? false);
     };
-    editor = new FileEditor(doc, updateTitle);
+    editor = new FileEditor(doc, updateTitle, project.remote);
     updateTitle();
     const tab: FileTab = { id: nextId++, kind: "file", project, editor, el: editor.el, tabEl };
     tabEl.append(title, x);
@@ -325,6 +338,13 @@ async function openFile(path: string, project = cur) {
 }
 
 async function switchProject(p: Project) {
+  if (cur !== p) {
+    $("files").replaceChildren();
+    $("cwd").textContent = p.dir;
+    document.querySelector<HTMLElement>(".explorer-help")!.textContent = p.remote
+      ? "SSH · 点击编辑 · 拖入文件上传 · Alt+点击插入路径"
+      : "点击打开 · 拖入文件复制 · 右键操作 · Alt+点击插入路径";
+  }
   cur = p;
   cwd = p.dir;
   save();
@@ -348,11 +368,11 @@ async function switchProject(p: Project) {
       delete p.restoring;
       showActive();
     }
-  } else if (!p.tabs.length) await openTab(p, "pi", p.path);
+  } else if (!p.remote && !p.tabs.length) await openTab(p, "pi", p.path);
 }
 
 async function openProject(path: string) {
-  const existing = projects.find((p) => p.path === path);
+  const existing = projects.find((p) => !p.remote && p.path === path);
   if (existing) { await switchProject(existing); return; }
   const chip = document.createElement("div");
   const p: Project = { path, tabs: [], active: null, dir: path, chip };
@@ -368,6 +388,7 @@ async function closeProject(p: Project) {
     if (terminals && !(await ask(`关闭工程 ${base(p.path)}？其中 ${terminals} 个终端会被结束。`, { title: "tcli", kind: "warning" }))) return;
     if (!(await confirmClose(fileEditors(p.tabs)))) return;
     for (const t of [...p.tabs]) await disposeTab(t);
+    if (p.remote) await invoke("remote_close", { remote: p.remote });
     p.tabs = [];
     const i = projects.indexOf(p);
     projects.splice(i, 1);
@@ -382,7 +403,7 @@ async function closeProject(p: Project) {
 
 async function pickProject(inWsl = false) {
   try {
-    const defaultPath = inWsl ? await wslHome() : cwd || undefined;
+    const defaultPath = inWsl ? await wslHome() : cur?.remote ? undefined : cwd || undefined;
     const dir = await open({ directory: true, multiple: false, defaultPath, title: inWsl ? "打开 WSL 工程文件夹" : "打开工程文件夹" });
     if (typeof dir === "string") await openProject(dir);
   } catch (error) { explorerMessage(`无法打开工程：${error}`, true); }
@@ -468,8 +489,8 @@ function renderProjects() {
     indicator.title = "工程中有终端正在运行";
     const t = document.createElement("span");
     t.className = "t";
-    t.textContent = base(p.path);
-    t.title = p.path;
+    t.textContent = p.ssh ? `SSH ${p.ssh.destination} · ${base(p.path)}` : base(p.path);
+    t.title = p.ssh ? `${p.ssh.destination}:${p.ssh.port ?? "默认端口"}\n${p.path}` : p.path;
     const x = document.createElement("span");
     x.className = "x";
     x.textContent = "×";
@@ -478,7 +499,11 @@ function renderProjects() {
     c.onclick = () => void switchProject(p);
   }
   const nav = $("projects");
-  nav.replaceChildren(...projects.map((p) => p.chip), add);
+  const remote = document.createElement("button");
+  remote.className = "add";
+  remote.textContent = "+ SSH 工程";
+  remote.onclick = () => connectSsh();
+  nav.replaceChildren(...projects.map((p) => p.chip), add, remote);
   if (navigator.userAgent.includes("Windows")) {
     const wsl = document.createElement("button");
     wsl.className = "add";
@@ -486,6 +511,71 @@ function renderProjects() {
     wsl.onclick = () => void pickProject(true);
     nav.append(wsl);
   }
+}
+
+const sshDialog = $<HTMLDialogElement>("ssh-dialog");
+const destination = $<HTMLInputElement>("ssh-destination");
+const identity = $<HTMLInputElement>("ssh-identity");
+$("ssh-cancel").onclick = () => sshDialog.close();
+$("ssh-clear").onclick = () => { identity.value = ""; };
+$("ssh-browse").onclick = async () => {
+  try {
+    const file = await open({ title: "选择 SSH 私钥", multiple: false });
+    if (typeof file === "string") identity.value = file;
+  } catch (error) { explorerMessage(`无法选择私钥：${error}`, true); }
+};
+let connecting = false;
+async function openRemote(ssh: SshOptions, path: string, existing?: Project) {
+  if (connecting) { explorerMessage("正在连接 SSH 工程，请稍候"); return; }
+  connecting = true;
+  const remote = existing?.remote ?? crypto.randomUUID();
+  const auth = $<HTMLDialogElement>("ssh-auth");
+  const input = $<HTMLInputElement>("ssh-answer");
+  const onPrompt = new Channel<string>();
+  onPrompt.onmessage = question => {
+    $("ssh-question").textContent = `${ssh.destination}\n${question}`;
+    input.value = "";
+    input.placeholder = question.includes("yes/no") ? "核对主机指纹后输入 yes" : "按上方提示输入";
+    auth.returnValue = "";
+    $("ssh-abort").onclick = () => auth.close();
+    auth.onclose = () => {
+      const answer = auth.returnValue === "submit" ? input.value : null;
+      input.value = "";
+      void invoke("ssh_answer", { answer });
+    };
+    auth.showModal();
+    input.focus();
+  };
+  explorerMessage(`正在连接 ${ssh.destination}…`);
+  try {
+    const root = await invoke<string>("remote_connect", { ssh, path, remote, onPrompt });
+    if (existing && !projects.includes(existing)) { await invoke("remote_close", { remote }); return; }
+    const project = existing ?? { remote, ssh, path: root, dir: root, tabs: [], active: null, chip: document.createElement("div") };
+    if (!existing) projects.push(project);
+    await switchProject(project);
+  } catch (error) { explorerMessage(`无法打开 SSH 工程：${error}`, true); }
+  finally {
+    connecting = false;
+    auth.onclose = null;
+    auth.close();
+    input.value = "";
+  }
+}
+function connectSsh(p?: Project) {
+  $("ssh-root-field").hidden = !!p;
+  $("ssh-title").textContent = p ? "新建 SSH 终端" : "打开 SSH 工程";
+  $("ssh-hint").textContent = p ? "密码和私钥口令请按终端提示输入。文件树仍显示当前工程。" : "远端需安装 Python 3。连接后可浏览和编辑远端文件。";
+  sshDialog.returnValue = "";
+  sshDialog.onclose = () => {
+    sshDialog.onclose = null;
+    if (sshDialog.returnValue !== "connect") return;
+    const port = $<HTMLInputElement>("ssh-port").valueAsNumber;
+    const options = { destination: destination.value.trim(), port: port || undefined, identity: identity.value || undefined };
+    if (!p) void openRemote(options, $<HTMLInputElement>("ssh-root").value.trim());
+    else if (projects.includes(p)) void openTab(p, "ssh", p.path, undefined, options);
+  };
+  sshDialog.showModal();
+  destination.select();
 }
 
 function renderTabs() {
@@ -499,6 +589,22 @@ function renderTabs() {
     b.onclick = () => void openTab(p, kind, cwd || p.path);
     return b;
   };
+  const ssh = document.createElement("button");
+  ssh.className = "add";
+  ssh.textContent = "+ SSH";
+  ssh.title = "使用系统 OpenSSH 连接远程主机";
+  ssh.onclick = () => connectSsh(p);
+  if (p.ssh) {
+    const options = p.ssh;
+    ssh.textContent = "+ SSH 终端";
+    ssh.onclick = () => void openTab(p, "ssh", p.dir, undefined, options);
+    const reconnect = document.createElement("button");
+    reconnect.className = "add";
+    reconnect.textContent = "重连文件服务";
+    reconnect.onclick = () => void openRemote(options, p.path, p);
+    $("tabs").replaceChildren(...p.tabs.map(t => t.tabEl), ssh, reconnect);
+    return;
+  }
   const resume = document.createElement("button");
   resume.className = "add";
   resume.textContent = "恢复 pi";
@@ -519,7 +625,7 @@ function renderTabs() {
   $("tabs").replaceChildren(
     ...p.tabs.map((t) => t.tabEl),
     add("+ pi", "在资源管理器当前目录新开 pi", "pi"),
-    add("+ shell", "在资源管理器当前目录新开 Shell", "shell"), resume,
+    add("+ shell", "在资源管理器当前目录新开 Shell", "shell"), ssh, resume,
   );
 }
 
@@ -542,8 +648,8 @@ window.addEventListener("keydown", (ev) => {
   let run: (() => void) | undefined;
   if (matchesShortcut(ev, "settings")) run = openSettings;
   else if (matchesShortcut(ev, "openProject")) run = () => { void pickProject(); };
-  else if (matchesShortcut(ev, "newPi") && p) run = () => { void openTab(p, "pi", cwd || p.path); };
-  else if (matchesShortcut(ev, "newShell") && p) run = () => { void openTab(p, "shell", cwd || p.path); };
+  else if (matchesShortcut(ev, "newPi") && p && !p.remote) run = () => { void openTab(p, "pi", cwd || p.path); };
+  else if (matchesShortcut(ev, "newShell") && p) run = () => { void openTab(p, p.ssh ? "ssh" : "shell", cwd || p.path, undefined, p.ssh); };
   else if (matchesShortcut(ev, "closeTab") && p) {
     const tab = p.active;
     run = () => {
@@ -554,7 +660,7 @@ window.addEventListener("keydown", (ev) => {
   else if (matchesShortcut(ev, "saveFile") && p?.active?.kind === "file") {
     const editor = p.active.editor;
     run = () => { void editor.save(); };
-  } else if (matchesShortcut(ev, "openExplorer") && cwd) run = () => { void revealInExplorer(cwd); };
+  } else if (matchesShortcut(ev, "openExplorer") && cwd && !p?.remote) run = () => { void revealInExplorer(cwd); };
   else if (matchesShortcut(ev, "nextTab") && p && p.tabs.length > 1 && p.active) {
     run = () => selectTab(p.tabs[(p.tabs.indexOf(p.active!) + 1) % p.tabs.length]);
   }
@@ -605,7 +711,7 @@ async function loadDir(path: string, preserveFilter = false) {
   const project = cur;
   tree?.dispose();
   tree = null;
-  const treeMode = explorerMode() === "tree";
+  const treeMode = !!project?.remote || explorerMode() === "tree";
   const ul = $("files");
   delete ul.dataset.dropDirectory;
   ul.setAttribute("role", treeMode ? "tree" : "list");
@@ -620,15 +726,18 @@ async function loadDir(path: string, preserveFilter = false) {
     $("cwd").title = `${path}\n工程文件树 · 点击刷新`;
     ul.replaceChildren();
     ul.dataset.dropDirectory = path;
-    explorerMessage("");
+    explorerMessage(project.remote ? "正在读取远端文件树…" : "");
     let expanded = expandedDirectories.get(project);
     if (!expanded) { expanded = new Set(); expandedDirectories.set(project, expanded); }
     const currentTree = new FileTree(ul, expanded,
-      (file, alt) => { if (alt) void insertPath(file); else void openFile(file); },
-      message => explorerMessage(message, true));
+      (file, alt) => { if (alt) void insertPath(file); else void openFile(file, project); },
+      message => explorerMessage(message, true), project.remote);
     tree = currentTree;
     currentTree.setFilter(filter.value);
-    try { await currentTree.load(path); }
+    try {
+      await currentTree.load(path);
+      if (tree === currentTree && project.remote && $("explorer-message").textContent === "正在读取远端文件树…") explorerMessage("");
+    }
     catch (error) { if (request === directoryRequest && cur === project) explorerMessage(`无法读取目录：${error}`, true); }
     return;
   }
@@ -678,7 +787,7 @@ async function copyDroppedFiles(paths: string[], directory: string) {
   const failures: string[] = [];
   explorerMessage(`正在复制 ${paths.length} 个文件到 ${directory}…`);
   for (const source of paths) {
-    try { await invoke("copy_dropped_file", { source, directory }); }
+    try { await invoke(project.remote ? "remote_upload" : "copy_dropped_file", { remote: project.remote, source, directory }); }
     catch (error) { failures.push(`${base(source)}（${error}）`); }
   }
   if (cur !== project || cwd !== view) return;
@@ -717,9 +826,10 @@ async function revealInExplorer(path: string) {
   catch (error) { explorerMessage(`无法打开资源管理器：${error}`, true); }
 }
 async function pickFile() {
-  if (!cur) return;
-  const path = await open({ directory: false, multiple: false, defaultPath: cwd || cur.path, title: "打开文件" });
-  if (typeof path === "string") await openFile(path);
+  const project = cur;
+  if (!project || project.remote) return;
+  const path = await open({ directory: false, multiple: false, defaultPath: cwd || project.path, title: "打开文件" });
+  if (typeof path === "string" && projects.includes(project)) await openFile(path, project);
 }
 
 let explorerMenu: HTMLElement | null = null;
@@ -760,9 +870,11 @@ function showExplorerMenu(event: MouseEvent) {
   if (row) action(directory ? tree ? tree.isExpanded(path) ? "折叠目录" : "展开目录" : "进入目录" : "打开文件",
     () => directory ? tree ? tree.toggle(path) : loadDir(path) : openFile(path));
   action("插入路径到终端", () => insertPath(path), !!cur.active && cur.active.kind !== "file");
-  action(directory ? "在资源管理器中打开" : "在资源管理器中定位", () => revealInExplorer(path));
+  if (!cur.remote) {
+    action(directory ? "在资源管理器中打开" : "在资源管理器中定位", () => revealInExplorer(path));
+    action("选择文件打开…", pickFile);
+  }
   menu.append(document.createElement("hr"));
-  action("选择文件打开…", pickFile);
   action("刷新", () => loadDir(currentDir));
   if (!tree) action("上一级目录", () => loadDir(parent(currentDir)), parent(currentDir) !== currentDir);
   menu.onkeydown = key => {
@@ -804,6 +916,10 @@ async function insertPath(p: string) {
   const terminal = wslLocation(t.dir);
   const file = wslLocation(p);
   if (terminal && file && terminal.distribution.toLowerCase() === file.distribution.toLowerCase()) p = file.path;
+  if (t.project.remote) {
+    if (/[\x00-\x1f\x7f]/.test(p)) { explorerMessage("路径含控制字符，无法插入终端", true); return; }
+    p = "'" + p.replaceAll("'", "'\\''") + "'";
+  }
   t.term.paste(p + " ");
   t.term.focus();
 }

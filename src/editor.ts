@@ -9,7 +9,7 @@ import { languages } from "@codemirror/language-data";
 import { oneDark } from "@codemirror/theme-one-dark";
 
 export interface FileDocument {
-  path: string; kind: "text" | "image"; content: string; revision: string; format: string;
+  path: string; kind: "text" | "image" | "pdf"; content: string; revision: string; format: string;
 }
 const element = <K extends keyof HTMLElementTagNameMap>(tag: K, cls: string, text = "") => {
   const el = document.createElement(tag);
@@ -24,6 +24,7 @@ export class FileEditor {
   readonly path: string;
   private doc: FileDocument;
   private view?: EditorView;
+  private pdf?: import("./pdf-reader").PdfReader;
   private savedContent: string;
   private language = new Compartment();
   private editable = new Compartment();
@@ -40,7 +41,7 @@ export class FileEditor {
     this.saveButton.title = `保存${shortcutLabel("saveFile") ? ` (${shortcutLabel("saveFile")})` : ""}`;
   };
 
-  constructor(doc: FileDocument, private changed: () => void) {
+  constructor(doc: FileDocument, private changed: () => void, private remote?: string) {
     this.doc = doc;
     this.el.tabIndex = -1;
     this.path = doc.path;
@@ -57,6 +58,7 @@ export class FileEditor {
       try { await invoke("open_in_explorer", { path: this.path }); }
       catch (error) { this.notify(`无法打开资源管理器：${error}`, true); }
     };
+    revealButton.hidden = !!remote;
     toolbar.append(path, revealButton, this.reloadButton, this.saveButton);
     this.message.setAttribute("role", "status");
     this.message.hidden = true;
@@ -94,9 +96,18 @@ export class FileEditor {
   private mount() {
     this.view?.destroy();
     this.view = undefined;
+    this.pdf?.dispose();
+    this.pdf = undefined;
     this.body.replaceChildren();
     this.position.textContent = "";
-    if (this.doc.kind === "image") {
+    if (this.doc.kind === "pdf") {
+      const doc = this.doc;
+      void import("./pdf-reader").then(({ PdfReader }) => {
+        if (!this.disposed && this.doc === doc) this.pdf = new PdfReader(this.body, doc.path, this.remote);
+      }).catch(error => {
+        if (!this.disposed && this.doc === doc) this.notify(`无法加载 PDF 阅读器：${error}`, true);
+      });
+    } else if (this.doc.kind === "image") {
       const image = element("img", "file-image");
       image.alt = fileName(this.path);
       image.onload = () => { this.position.textContent = `${image.naturalWidth} × ${image.naturalHeight}`; };
@@ -142,7 +153,7 @@ export class FileEditor {
     const content = this.view.state.doc.toString();
     this.saving = (async () => {
       try {
-        const revision = await invoke<string>("save_file", { path: this.path, content, revision: this.doc.revision });
+        const revision = await invoke<string>(this.remote ? "remote_save" : "save_file", { remote: this.remote, path: this.path, content, revision: this.doc.revision });
         this.doc.revision = revision;
         this.savedContent = content;
         this.notify("已保存");
@@ -165,7 +176,7 @@ export class FileEditor {
     this.view?.dispatch({ effects: this.editable.reconfigure([EditorState.readOnly.of(true), EditorView.editable.of(false)]) });
     this.update();
     try {
-      const doc = await invoke<FileDocument>("read_file", { path: this.path });
+      const doc = await invoke<FileDocument>(this.remote ? "remote_read" : "read_file", { remote: this.remote, path: this.path });
       if (this.disposed) return;
       this.doc = doc;
       this.savedContent = doc.content;
@@ -185,6 +196,7 @@ export class FileEditor {
     this.disposed = true;
     window.removeEventListener("shortcuts-changed", this.updateShortcutHint);
     this.view?.destroy();
+    this.pdf?.dispose();
     this.el.remove();
   }
 }
