@@ -517,11 +517,14 @@ const sshDialog = $<HTMLDialogElement>("ssh-dialog");
 const destination = $<HTMLInputElement>("ssh-destination");
 const identity = $<HTMLInputElement>("ssh-identity");
 $("ssh-cancel").onclick = () => sshDialog.close();
-$("ssh-clear").onclick = () => { identity.value = ""; };
+$("ssh-clear").onclick = () => { identity.value = ""; sshHosts.value = ""; };
 $("ssh-browse").onclick = async () => {
   try {
     const file = await open({ title: "选择 SSH 私钥", multiple: false });
-    if (typeof file === "string") identity.value = file;
+    if (typeof file === "string") {
+      identity.value = file;
+      sshHosts.value = "";
+    }
   } catch (error) { explorerMessage(`无法选择私钥：${error}`, true); }
 };
 let connecting = false;
@@ -561,7 +564,48 @@ async function openRemote(ssh: SshOptions, path: string, existing?: Project) {
     input.value = "";
   }
 }
+const sshHosts = $<HTMLSelectElement>("ssh-hosts");
+const sshPort = $<HTMLInputElement>("ssh-port");
+const sshRoot = $<HTMLInputElement>("ssh-root");
+let recentHosts: SshOptions[] = [];
+
+function addHostGroup(label: string, hosts: SshOptions[]) {
+  if (!hosts.length) return;
+  const group = document.createElement("optgroup");
+  group.label = label;
+  for (const host of hosts) {
+    const name = [host.destination, host.port && `端口 ${host.port}`, host.identity].filter(Boolean).join(" · ");
+    group.append(new Option(name, JSON.stringify(host)));
+  }
+  sshHosts.append(group);
+}
+
+function loadSshHosts() {
+  const manual = new Option("手动输入", "");
+  sshHosts.replaceChildren(manual);
+  addHostGroup("最近输入", recentHosts);
+  void invoke<string[]>("ssh_hosts").then(aliases => {
+    if (!sshHosts.contains(manual)) return;
+    addHostGroup("~/.ssh/config", aliases.map(destination => ({ destination })));
+    if (sshHosts.length === 1) manual.text = "暂无主机，请在下方输入";
+  }).catch(() => { manual.text = "无法读取 SSH 配置，可手动输入"; });
+}
+
+sshHosts.onchange = () => {
+  const host: Partial<SshOptions> = sshHosts.value ? JSON.parse(sshHosts.value) : {};
+  destination.value = host.destination ?? "";
+  sshPort.value = host.port?.toString() ?? "";
+  identity.value = host.identity ?? "";
+  sshRoot.value = "";
+  if (!host.destination) destination.focus();
+};
+for (const field of [destination, sshPort]) {
+  field.oninput = () => { sshHosts.value = ""; };
+}
+
 function connectSsh(p?: Project) {
+  loadSshHosts();
+  sshDialog.querySelector("form")!.reset();
   $("ssh-root-field").hidden = !!p;
   $("ssh-title").textContent = p ? "新建 SSH 终端" : "打开 SSH 工程";
   $("ssh-hint").textContent = p ? "密码和私钥口令请按终端提示输入。文件树仍显示当前工程。" : "远端需安装 Python 3。连接后可浏览和编辑远端文件。";
@@ -569,9 +613,10 @@ function connectSsh(p?: Project) {
   sshDialog.onclose = () => {
     sshDialog.onclose = null;
     if (sshDialog.returnValue !== "connect") return;
-    const port = $<HTMLInputElement>("ssh-port").valueAsNumber;
+    const port = sshPort.valueAsNumber;
     const options = { destination: destination.value.trim(), port: port || undefined, identity: identity.value || undefined };
-    if (!p) void openRemote(options, $<HTMLInputElement>("ssh-root").value.trim());
+    recentHosts = [options, ...recentHosts.filter(h => h.destination !== options.destination || h.port !== options.port || h.identity !== options.identity)].slice(0, 12);
+    if (!p) void openRemote(options, sshRoot.value.trim());
     else if (projects.includes(p)) void openTab(p, "ssh", p.path, undefined, options);
   };
   sshDialog.showModal();

@@ -21,6 +21,8 @@
     <dialog id="ssh-dialog" class="save-dialog" aria-labelledby="ssh-title">
       <form method="dialog" autocomplete="off">
         <h3 id="ssh-title">新建 SSH 连接</h3>
+        <label for="ssh-hosts">主机列表</label>
+        <select id="ssh-hosts"></select>
         <label for="ssh-destination">主机或 SSH 配置别名</label>
         <input id="ssh-destination" required pattern="\S+" placeholder="user@host 或 dev-box" autofocus />
         <label for="ssh-port">端口</label>

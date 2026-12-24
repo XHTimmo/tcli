@@ -8,6 +8,57 @@ pub struct SshOptions {
     identity: Option<PathBuf>,
 }
 
+fn host_aliases(config: &str) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut aliases = Vec::new();
+    for line in config.trim_start_matches('\u{feff}').lines() {
+        let Some((key, values)) = line.trim().split_once([' ', '\t', '=']) else {
+            continue;
+        };
+        if !key.eq_ignore_ascii_case("Host") {
+            continue;
+        }
+        let values = values
+            .split('#')
+            .next()
+            .unwrap()
+            .trim_start_matches([' ', '\t', '=']);
+        for token in values.split_whitespace() {
+            let alias = token.trim_matches('"');
+            if valid_host(alias) && seen.insert(alias.to_ascii_lowercase()) {
+                aliases.push(alias.to_owned());
+            }
+        }
+    }
+    aliases
+}
+
+#[tauri::command]
+pub fn ssh_hosts(app: tauri::AppHandle) -> Result<Vec<String>, String> {
+    use tauri::Manager;
+    let home = app.path().home_dir().map_err(|e| e.to_string())?;
+    match std::fs::read_to_string(home.join(".ssh").join("config")) {
+        Ok(config) => Ok(host_aliases(&config)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn valid_host(host: &str) -> bool {
+    !host.is_empty()
+        && !host.starts_with('-')
+        && host
+            .chars()
+            .all(|c| c.is_alphanumeric() || "._-:%".contains(c))
+        && (!host.contains(':')
+            || host
+                .split('%')
+                .next()
+                .unwrap()
+                .parse::<std::net::Ipv6Addr>()
+                .is_ok())
+}
+
 impl SshOptions {
     pub fn terminal(self, directory: Option<&str>) -> Result<CommandBuilder, String> {
         use base64::{engine::general_purpose::STANDARD, Engine};
@@ -34,20 +85,7 @@ impl SshOptions {
             Some(_) => return Err("请检查 SSH 用户名".into()),
             None => &self.destination,
         };
-        if host.is_empty()
-            || host.starts_with('-')
-            || self.destination.starts_with('-')
-            || !host
-                .chars()
-                .all(|c| c.is_alphanumeric() || "._-:%".contains(c))
-            || (host.contains(':')
-                && host
-                    .split('%')
-                    .next()
-                    .unwrap()
-                    .parse::<std::net::Ipv6Addr>()
-                    .is_err())
-        {
+        if self.destination.starts_with('-') || !valid_host(host) {
             return Err("请输入主机名、IP 或 SSH 别名，端口请单独填写".into());
         }
         // Keep OpenSSH defaults (including host key verification and ~/.ssh/config).
@@ -74,6 +112,14 @@ impl SshOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lists_concrete_ssh_aliases_in_file_order() {
+        let config = "\u{feff}Host dev prod # comment\r\n HostName example.org\n\
+                      hOSt = DEV \"lab\" *.org !excluded db? -bad\nHost=server\nHost *";
+        assert_eq!(host_aliases(config), ["dev", "prod", "lab", "server"]);
+        assert!(host_aliases("# Host ignored\nMatch host test").is_empty());
+    }
 
     fn options(destination: &str) -> SshOptions {
         SshOptions {

@@ -177,7 +177,7 @@ fn main() {
         .manage(remote::Remotes::default())
         .manage(askpass::Prompt::default())
         .invoke_handler(tauri::generate_handler![
-            askpass::ssh_answer, remote::remote_connect, remote::remote_close, remote::remote_list,
+            ssh::ssh_hosts, askpass::ssh_answer, remote::remote_connect, remote::remote_close, remote::remote_list,
             remote::remote_read, remote::remote_pdf, remote::remote_save, remote::remote_upload,
             pty::pty_spawn, pty::pty_write, pty::pty_resize, pty::pty_close, list_dir, sys_snapshot, kill_process, home_dir,
             wsl::wsl_home, open_web_url, pi::detect_pi, pi::install_pi,
