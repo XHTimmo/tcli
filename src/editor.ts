@@ -34,6 +34,10 @@ export class FileEditor {
   private position = element("span", "editor-position");
   private message = element("div", "editor-message");
   private body = element("div", "editor-body");
+  private modes = element("div", "md-modes");
+  private mode: "编辑" | "分屏" | "预览" = "编辑";
+  private preview = element("article", "md-preview");
+  private previewTimer?: number;
   private saving: Promise<boolean> | null = null;
   private loading = false;
   private disposed = false;
@@ -59,7 +63,18 @@ export class FileEditor {
       catch (error) { this.notify(`无法打开资源管理器：${error}`, true); }
     };
     revealButton.hidden = !!remote;
-    toolbar.append(path, revealButton, this.reloadButton, this.saveButton);
+    for (const mode of ["编辑", "分屏", "预览"] as const) {
+      const button = element("button", "", mode);
+      button.onclick = () => { this.mode = mode; this.applyMode(); this.focus(); };
+      this.modes.append(button);
+    }
+    this.preview.tabIndex = 0;
+    this.preview.setAttribute("aria-label", "Markdown 预览");
+    this.preview.onclick = event => {
+      const url = (event.target as Element).closest<HTMLButtonElement>("button[data-url]")?.dataset.url;
+      if (url) void invoke("open_web_url", { url }).catch(error => this.notify(`无法打开链接：${error}`, true));
+    };
+    toolbar.append(path, this.modes, revealButton, this.reloadButton, this.saveButton);
     this.message.setAttribute("role", "status");
     this.message.hidden = true;
     const footer = element("div", "editor-footer");
@@ -93,7 +108,33 @@ export class FileEditor {
     this.changed();
   }
 
+  private applyMode() {
+    clearTimeout(this.previewTimer);
+    for (const button of this.modes.children) {
+      button.setAttribute("aria-pressed", String(button.textContent === this.mode));
+    }
+    this.body.classList.toggle("md-split", this.mode === "分屏");
+    this.body.classList.toggle("md-only", this.mode === "预览");
+    this.preview.hidden = this.mode === "编辑";
+    if (!this.preview.hidden) void this.renderPreview();
+  }
+
+  private async renderPreview() {
+    const view = this.view;
+    if (!view || this.preview.hidden || this.disposed) return;
+    try {
+      const { renderMarkdown } = await import("./markdown");
+      if (this.disposed || this.view !== view || this.preview.hidden) return;
+      this.preview.innerHTML = renderMarkdown(view.state.doc.toString());
+    } catch (error) {
+      this.preview.textContent = `Markdown 预览失败：${error}`;
+    }
+  }
+
   private mount() {
+    clearTimeout(this.previewTimer);
+    this.modes.hidden = this.doc.kind !== "text" || !/\.(md|markdown|mdown|mkd)$/i.test(this.path);
+    this.body.classList.remove("md-split", "md-only");
     this.view?.destroy();
     this.view = undefined;
     this.pdf?.dispose();
@@ -125,12 +166,22 @@ export class FileEditor {
             EditorView.contentAttributes.of({ "aria-label": `编辑 ${fileName(this.path)}` }),
             keymap.of([indentWithTab]),
             EditorView.updateListener.of(update => {
-              if (update.docChanged) this.notify();
+              if (update.docChanged) {
+                this.notify();
+                if (!this.modes.hidden && !this.preview.hidden) {
+                  clearTimeout(this.previewTimer);
+                  this.previewTimer = window.setTimeout(() => void this.renderPreview(), 160);
+                }
+              }
               if (update.docChanged || update.selectionSet) this.update();
             }),
           ],
         }),
       });
+      if (!this.modes.hidden) {
+        this.body.append(this.preview);
+        this.applyMode();
+      }
       const view = this.view;
       const language = languages.find(lang => lang.filename?.test(fileName(this.path)))
         || languages.find(lang => lang.extensions.includes(fileName(this.path).split(".").pop()?.toLowerCase() || ""));
@@ -142,7 +193,8 @@ export class FileEditor {
   }
 
   focus() {
-    if (this.view) { this.view.requestMeasure(); this.view.focus(); }
+    if (!this.modes.hidden && this.mode === "预览") this.preview.focus();
+    else if (this.view) { this.view.requestMeasure(); this.view.focus(); }
     else this.el.focus();
   }
 
@@ -194,6 +246,7 @@ export class FileEditor {
 
   dispose() {
     this.disposed = true;
+    clearTimeout(this.previewTimer);
     window.removeEventListener("shortcuts-changed", this.updateShortcutHint);
     this.view?.destroy();
     this.pdf?.dispose();
