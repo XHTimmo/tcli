@@ -12,14 +12,20 @@ impl Location {
         cmd.args(["--distribution", &self.distribution, "--cd", &self.path]);
         if kind == "pi" {
             // Interactive Bash loads the same PATH as a user terminal (including nvm).
-            cmd.args(["--exec", "bash", "-ic", "exec pi \"$@\"", "tcli"]);
+            // Non-login Bash may see the Windows shim but miss pi's Linux Node installation.
+            let launch = r#"if ! command -v node >/dev/null && [[ -x ~/.local/bin/node && -x ~/.local/bin/pi ]]; then
+                export PATH="$HOME/.local/bin:$PATH"
+            fi
+            exec pi "$@""#;
+            cmd.args(["--exec", "bash", "-ic", launch, "tcli"]);
             if let Some(id) = session {
                 let flag = if id.ends_with(".jsonl") { "--session" } else { "--session-id" };
                 cmd.args([flag, id]);
             }
         }
         let mut env = std::env::var("WSLENV").unwrap_or_default();
-        for key in ["TERM", "TERM_PROGRAM", "COLORTERM", "PI_HYPERLINKS", "PI_IMAGE_PROTOCOL", "PI_HARDWARE_CURSOR"] {
+        cmd.env("PI_CLIPBOARD_OSC52", "1");
+        for key in ["TERM", "TERM_PROGRAM", "COLORTERM", "PI_HYPERLINKS", "PI_IMAGE_PROTOCOL", "PI_HARDWARE_CURSOR", "PI_CLIPBOARD_OSC52"] {
             if !env.split(':').any(|item| item.split('/').next() == Some(key)) {
                 if !env.is_empty() { env.push(':'); }
                 env.push_str(key);

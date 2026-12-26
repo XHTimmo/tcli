@@ -149,7 +149,10 @@ async function openTab(p: Project, kind: TerminalTab["kind"], dir: string, saved
   indicator.className = "running-indicator";
   indicator.title = ssh ? "SSH 进程运行中" : kind === "pi" ? "pi 正在执行任务" : "Shell 进程运行中";
   tabEl.append(indicator, t, x);
-  const disposeInput = attachTerminalInput(term, el, kind, message => explorerMessage(message, true));
+  const disposeInput = attachTerminalInput(term, el, kind, message => explorerMessage(message, true),
+    ssh ? () => ask(`允许 ${defaultName} 写入本机剪贴板吗？\n允许后，此标签在前台时，远端程序可覆盖剪贴板内容。仅对可信主机开启。`, {
+      title: "tcli · SSH 复制", kind: "warning", okLabel: "允许此标签", cancelLabel: "拒绝此标签",
+    }) : undefined);
   const sessionId = kind === "pi" ? saved?.sessionId ?? crypto.randomUUID() : undefined;
   const tab: TerminalTab = { id, kind, project: p, dir, name: saved?.name, sessionId, history: saved?.history, term, fit, el, tabEl, disposeInput, ready: Promise.resolve() };
   const updateTitle = () => {

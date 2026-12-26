@@ -8,14 +8,14 @@ globalThis.clipboardMock = {
   writeText: async text => { copied.push(text); },
   readText: () => readClipboard(),
 };
-globalThis.document = { querySelector: () => null };
+globalThis.document = { querySelector: () => null, hasFocus: () => true };
 const source = readFileSync(new URL("../src/terminal-input.ts", import.meta.url), "utf8")
   .replace('import { readText, writeText } from "@tauri-apps/plugin-clipboard-manager";',
     'const { readText, writeText } = globalThis.clipboardMock;');
 const { attachTerminalInput } = await import("data:text/javascript;base64," + Buffer.from(stripTypeScriptTypes(source)).toString("base64"));
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
-function setup(kind = "pi") {
+function setup(kind = "pi", allowRemoteCopy) {
   const el = new EventTarget();
   el.isConnected = true;
   el.hiddenTab = false;
@@ -30,7 +30,7 @@ function setup(kind = "pi") {
       return { dispose: () => { released = true; } };
     } },
   };
-  const dispose = attachTerminalInput(term, el, kind, message => errors.push(message));
+  const dispose = attachTerminalInput(term, el, kind, message => errors.push(message), allowRemoteCopy);
   const event = (type, fields = {}) => {
     const e = new Event(type, { cancelable: true });
     Object.assign(e, { ctrlKey: false, shiftKey: false, altKey: false, metaKey: false, ...fields });
@@ -112,7 +112,40 @@ test("delayed paste does not steal focus or write to a disposed tab", async () =
   readClipboard = async () => "第一行\n第二行";
 });
 
-test("SSH ignores remote OSC 52 clipboard writes", async () => {
+test("SSH asks once per foreground tab and never answers clipboard queries", async () => {
+  let prompts = 0;
+  const request = "c;" + Buffer.from("远端\n回复").toString("base64");
+  for (const granted of [false, true]) {
+    const ssh = setup("ssh", async () => { prompts++; return granted; });
+    const before = copied.length;
+    ssh.osc("c;?");
+    ssh.el.hiddenTab = true;
+    ssh.osc(request);
+    ssh.el.hiddenTab = false;
+    assert.equal(prompts, Number(granted));
+    ssh.osc(request);
+    await tick();
+    ssh.osc(request);
+    await tick();
+    assert.equal(prompts, Number(granted) + 1);
+    assert.deepEqual(copied.slice(before), granted ? ["远端\n回复", "远端\n回复"] : []);
+    ssh.select("本地选区");
+    ssh.key("c", { ctrlKey: true });
+    assert.equal(copied.at(-1), "本地选区");
+    ssh.dispose();
+  }
+});
+
+test("closing SSH during confirmation cancels the write", async () => {
+  const ssh = setup("ssh", async () => true);
+  const count = copied.length;
+  ssh.osc("c;YQ==");
+  ssh.dispose();
+  await tick();
+  assert.equal(copied.length, count);
+});
+
+test("SSH ignores remote OSC 52 clipboard writes without a permission handler", async () => {
   const ssh = setup("ssh");
   const count = copied.length;
   ssh.osc("c;" + Buffer.from("remote").toString("base64"));

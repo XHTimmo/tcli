@@ -2,20 +2,28 @@ import type { Terminal } from "@xterm/xterm";
 import { readText, writeText } from "@tauri-apps/plugin-clipboard-manager";
 
 /** Keep clipboard gestures out of both the WebView and the application's mouse protocol. */
-export function attachTerminalInput(term: Terminal, el: HTMLElement, kind: "pi" | "shell" | "ssh", report: (message: string) => void) {
+export function attachTerminalInput(term: Terminal, el: HTMLElement, kind: "pi" | "shell" | "ssh", report: (message: string) => void, allowRemoteCopy?: () => Promise<boolean>) {
   const events = new AbortController();
   let disposed = false;
-  // Pi may use OSC 52 when it inherits WT_SESSION or runs through SSH.
+  let remotePermission: Promise<boolean> | undefined;
+  const writeOutput = async (text: string) => {
+    if (kind === "ssh") {
+      const active = () => !disposed && el.isConnected && !el.classList.contains("hidden");
+      if (!allowRemoteCopy || !active() || !document.hasFocus()) return;
+      remotePermission ??= allowRemoteCopy();
+      if (!await remotePermission || !active()) return;
+    }
+    await writeText(text);
+  };
   // Support writes only; clipboard queries must never expose local clipboard contents.
   const clipboard = term.parser.registerOscHandler(52, data => {
-    if (kind === "ssh") return true; // Remote output must not overwrite the local clipboard.
     const separator = data.indexOf(";");
     if (separator < 0) return true;
     const encoded = data.slice(separator + 1);
-    if (encoded === "?" || encoded.length > 100_000) return true;
+    if (!encoded || encoded === "?" || encoded.length > 100_000) return true;
     try {
       const text = new TextDecoder("utf-8", { fatal: true }).decode(Uint8Array.from(atob(encoded), c => c.charCodeAt(0)));
-      void writeText(text).catch(error => report(`无法复制 pi 输出：${error}`));
+      void writeOutput(text).catch(error => report(`无法复制终端输出：${error}`));
     } catch (error) { report(`无法解析 pi 剪贴板内容：${error}`); }
     return true;
   });
