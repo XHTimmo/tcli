@@ -50,7 +50,9 @@ main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .empty-actions button { padding: 6px 12px; }
 .empty-actions button:first-child { background: #233b58; color: #b9dcff; border-color: #3975ab; }
 .empty-actions button:hover { border-color: var(--accent); }
-.pane { position: absolute; inset: 0; padding: 4px 0 0 6px; }
+.pane { position: absolute; inset: 0; }
+/* FitAddon measures the full pane. Leave the gutter outside its content box. */
+.pane:not(.file-pane) { inset: 4px 0 0 6px; }
 .pane.hidden { visibility: hidden; }
 button { background: #222832; color: var(--fg); border: 1px solid var(--line); border-radius: 4px; padding: 3px 7px; font: inherit; cursor: pointer; }
 button:hover:not(:disabled) { border-color: var(--accent); }
@@ -116,6 +118,7 @@ button:focus-visible, input:focus-visible, #files li:focus-visible { outline: 1p
 .pi-dialog { width: min(600px, 90vw); max-width: 600px; }
 .pi-path { width: 100%; padding: 7px 9px; background: var(--bg); color: var(--fg); border: 1px solid var(--line); border-radius: 4px; font: inherit; }
 .pi-dialog .dialog-actions { flex-wrap: wrap; }
+.cli-buttons { display: flex; gap: 8px; flex-wrap: wrap; }
 .browser-setting { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 16px; }
 .browser-setting select { max-width: 65%; padding: 6px 8px; background: var(--bg); color: var(--fg); border: 1px solid var(--line); border-radius: 4px; font: inherit; }
 #files .tree-row { display: flex; align-items: center; min-height: 24px; gap: 4px; user-select: none; }

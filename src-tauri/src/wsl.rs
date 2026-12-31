@@ -22,10 +22,23 @@ impl Location {
                 let flag = if id.ends_with(".jsonl") { "--session" } else { "--session-id" };
                 cmd.args([flag, id]);
             }
+        } else if kind == "codex" {
+            // WSL imports the Windows PATH. Prefer a native CLI to a Windows npm shim.
+            let launch = r#"bin=$(type -P codex)
+            if [[ -x "$HOME/.local/bin/codex" && ( -z "$bin" || "$bin" == /mnt/?/* ) ]]; then
+                export PATH="$HOME/.local/bin:$PATH"
+            fi
+            if ! type -P codex >/dev/null; then echo 'Codex CLI not found in this WSL distribution. Install it here, then reopen this tab.' >&2; exit 127; fi
+            exec codex "$@""#;
+            cmd.args(["--exec", "bash", "-ic", launch, "tcli"]);
         }
         let mut env = std::env::var("WSLENV").unwrap_or_default();
-        cmd.env("PI_CLIPBOARD_OSC52", "1");
-        for key in ["TERM", "TERM_PROGRAM", "COLORTERM", "PI_HYPERLINKS", "PI_IMAGE_PROTOCOL", "PI_HARDWARE_CURSOR", "PI_CLIPBOARD_OSC52"] {
+        let mut keys = vec!["TERM", "TERM_PROGRAM", "COLORTERM"];
+        if kind != "codex" {
+            cmd.env("PI_CLIPBOARD_OSC52", "1");
+            keys.extend(["PI_HYPERLINKS", "PI_IMAGE_PROTOCOL", "PI_HARDWARE_CURSOR", "PI_CLIPBOARD_OSC52"]);
+        }
+        for key in keys {
             if !env.split(':').any(|item| item.split('/').next() == Some(key)) {
                 if !env.is_empty() { env.push(':'); }
                 env.push_str(key);

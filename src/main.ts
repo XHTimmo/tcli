@@ -1,10 +1,10 @@
 import { attachTerminalInput } from "./terminal-input";
 import { wslHome, wslLocation } from "./wsl";
-import { ensurePi } from "./pi";
+import { ensureCli } from "./cli";
 import { FileTree } from "./file-tree";
 import { connectFilter, filterList, renderList, type Entry } from "./file-list";
 import { base, displayPath, join, parent } from "./paths";
-import { explorerMode, matchesShortcut, openSettings, shortcutLabel } from "./settings";
+import { codexInline, explorerMode, matchesShortcut, openSettings, shortcutLabel, startupTerminal } from "./settings";
 import { initSplitters } from "./splitter";
 import { initDashboard } from "./dashboard";
 import type { FileEditor, FileDocument } from "./editor";
@@ -13,6 +13,7 @@ import { homeDir } from "@tauri-apps/api/path";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
+import { UnicodeGraphemesAddon } from "@xterm/addon-unicode-graphemes";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { ask, open } from "@tauri-apps/plugin-dialog";
@@ -23,7 +24,7 @@ const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as 
 // ---- projects: a folder with terminal and file tabs ----
 interface SshOptions { destination: string; port?: number; identity?: string }
 interface TerminalTab {
-  id: number; kind: "pi" | "shell" | "ssh"; project: Project;
+  id: number; kind: "pi" | "codex" | "shell" | "ssh"; project: Project;
   term: Terminal; fit: FitAddon; el: HTMLElement; tabEl: HTMLElement; disposeInput: () => void;
   name?: string; ready: Promise<void>; dir: string; sessionId?: string; history?: string; ended?: boolean;
 }
@@ -32,7 +33,7 @@ interface FileTab {
   editor: FileEditor; el: HTMLElement; tabEl: HTMLElement;
 }
 type Tab = TerminalTab | FileTab;
-type SavedTab = { kind: "file"; path: string } | { kind: "pi" | "shell"; name?: string; dir: string; sessionId?: string; history?: string };
+type SavedTab = { kind: "file"; path: string } | { kind: "pi" | "codex" | "shell"; name?: string; dir: string; sessionId?: string; history?: string };
 interface SavedProject { path: string; dir: string; tabs: SavedTab[]; active: number }
 interface Project {
   remote?: string;
@@ -40,7 +41,7 @@ interface Project {
   pending?: SavedProject;
   restoring?: boolean;
   closing?: boolean;
-  startPi?: boolean;
+  startTerminal?: boolean;
   filter?: string;
   path: string; tabs: Tab[]; active: Tab | null;
   dir: string; // directory the explorer last showed for this project
@@ -111,17 +112,19 @@ interface TerminalOptions {
   saved?: Extract<SavedTab, { dir: string }>;
   ssh?: SshOptions;
   restoring?: boolean;
+  resumeCodex?: boolean;
 }
-async function openTab(p: Project, kind: TerminalTab["kind"], dir: string, { saved, ssh, restoring }: TerminalOptions = {}) {
+async function openTab(p: Project, kind: TerminalTab["kind"], dir: string, { saved, ssh, restoring, resumeCodex }: TerminalOptions = {}) {
   const request = !restoring && p === cur ? ++focusRequest : undefined;
   const wsl = kind === "ssh" ? null : wslLocation(dir);
-  let piPath: string | null = null;
+  const label = { pi: "pi", codex: "Codex", shell: "Shell", ssh: "SSH" }[kind];
+  let cliPath: string | null = null;
   try {
-    if (kind === "pi" && !wsl) {
-      piPath = await ensurePi();
-      if (!piPath) return;
+    if ((kind === "pi" || kind === "codex") && !wsl) {
+      cliPath = await ensureCli(kind);
+      if (!cliPath) return;
     }
-  } catch (error) { explorerMessage(`无法配置 pi：${error}`, true); return; }
+  } catch (error) { explorerMessage(`无法配置 ${label}：${error}`, true); return; }
   if (!projects.includes(p) || p.closing) return;
   const id = nextId++;
   const el = document.createElement("div");
@@ -132,14 +135,14 @@ async function openTab(p: Project, kind: TerminalTab["kind"], dir: string, { sav
       void invoke("open_web_url", { url }).catch(error => explorerMessage(`无法打开链接：${error}`, true));
     }
   };
+  const openAppLink = (event: MouseEvent, url: string) => {
+    // With mouse reporting enabled, Shift lets the user open the link outside the CLI.
+    if ((kind === "pi" || kind === "codex") && term.modes.mouseTrackingMode !== "none" && !event.shiftKey) return;
+    openWebLink(event, url);
+  };
   const term: Terminal = new Terminal({
-    linkHandler: {
-      activate(event, url) {
-        // Fullscreen pi handles OSC 8 clicks through the PTY mouse protocol.
-        if (kind === "pi" && term.modes.mouseTrackingMode !== "none" && !event.shiftKey) return;
-        openWebLink(event, url);
-      },
-    },
+    linkHandler: { activate: openAppLink },
+    allowProposedApi: kind === "codex",
     fontFamily: '"Cascadia Mono", Consolas, monospace',
     fontSize: 13,
     scrollback: 3000,
@@ -148,39 +151,49 @@ async function openTab(p: Project, kind: TerminalTab["kind"], dir: string, { sav
   });
   const fit = new FitAddon();
   term.loadAddon(fit);
-  term.loadAddon(new WebLinksAddon(openWebLink));
+  if (kind === "codex") term.loadAddon(new UnicodeGraphemesAddon());
+  term.loadAddon(new WebLinksAddon(kind === "codex" ? openAppLink : openWebLink));
   term.open(el);
 
   const tabEl = document.createElement("div");
   tabEl.className = "tab";
   const t = document.createElement("span");
   t.className = "t";
-  const defaultName = ssh ? ssh.destination + (ssh.port ? ` · ${ssh.port}` : "") : dir === p.path ? kind : base(dir);
+  const defaultName = ssh ? ssh.destination + (ssh.port ? ` · ${ssh.port}` : "") : dir === p.path ? label : base(dir);
   const x = document.createElement("span");
   x.className = "x";
   x.textContent = "×";
   const indicator = document.createElement("span");
   indicator.className = "running-indicator";
-  indicator.title = ssh ? "SSH 进程运行中" : kind === "pi" ? "pi 正在执行任务" : "Shell 进程运行中";
+  indicator.title = kind === "pi" ? "pi 正在执行任务" : `${label} 进程运行中`;
   tabEl.append(indicator, t, x);
-  const disposeInput = attachTerminalInput(term, el, kind, message => explorerMessage(message, true),
-    ssh ? () => ask(`允许 ${defaultName} 写入本机剪贴板吗？\n允许后，此标签在前台时，远端程序可覆盖剪贴板内容。仅对可信主机开启。`, {
+  const disposeInput = attachTerminalInput(term, el, kind, message => explorerMessage(message, true), {
+    nativeWindows: !wsl && navigator.userAgent.includes("Windows"),
+    allowRemoteCopy: ssh ? () => ask(`允许 ${defaultName} 写入本机剪贴板吗？\n允许后，此标签在前台时，远端程序可覆盖剪贴板内容。仅对可信主机开启。`, {
       title: "tcli · SSH 复制", kind: "warning", okLabel: "允许此标签", cancelLabel: "拒绝此标签",
-    }) : undefined);
+    }) : undefined,
+  });
   const sessionId = kind === "pi" ? saved?.sessionId ?? crypto.randomUUID() : undefined;
   const tab: TerminalTab = { id, kind, project: p, dir, name: saved?.name, sessionId, history: saved?.history, term, fit, el, tabEl, disposeInput, ready: Promise.resolve() };
+  let nativeTitle = "";
   const updateTitle = () => {
-    const name = tab.name || defaultName;
-    t.textContent = (ssh ? "SSH " : kind === "pi" ? "π " : "› ") + name + (tab.ended ? " · 已退出" : "");
+    const name = tab.name || nativeTitle || defaultName;
+    const prefix = kind === "codex" ? (name === label ? "" : "Codex · ") : ssh ? "SSH " : kind === "pi" ? "π " : "› ";
+    t.textContent = prefix + name + (tab.ended ? " · 已退出" : "");
     t.title = `${name}\n${ssh ? defaultName : dir}\n右键重命名`;
+    if (kind === "codex" && !tab.ended) t.title += "\nShift+Enter 换行 · Ctrl+Shift+V 粘贴文本 · ? 查看原生快捷键";
   };
+  if (kind === "codex") term.onTitleChange(title => {
+    nativeTitle = title.trim().slice(0, 120);
+    updateTitle();
+  });
   updateTitle();
   tabEl.oncontextmenu = event => {
     event.preventDefault();
     const dialog = $<HTMLDialogElement>("rename-tab");
     const input = $<HTMLInputElement>("tab-name");
     dialog.returnValue = "";
-    input.value = tab.name ?? defaultName;
+    input.value = tab.name ?? (nativeTitle || defaultName);
     dialog.onclose = () => {
       if (dialog.returnValue === "save") {
         tab.name = input.value.trim() || undefined;
@@ -195,6 +208,8 @@ async function openTab(p: Project, kind: TerminalTab["kind"], dir: string, { sav
   if (tab.history) term.write(tab.history + "\r\n── 上次终端输出结束 ──\r\n");
   tabEl.onclick = () => selectTab(tab);
   x.onclick = (ev) => { ev.stopPropagation(); void closeTab(tab); };
+  // Size a restored background TUI before its first draw, even if it never takes focus.
+  if (kind === "codex") fit.fit();
   addTab(tab, request);
 
   const onData = new Channel<ArrayBuffer>();
@@ -204,7 +219,6 @@ async function openTab(p: Project, kind: TerminalTab["kind"], dir: string, { sav
     else {
       tab.ended = true;
       term.options.disableStdin = true;
-      const label = ssh ? "SSH" : kind === "pi" ? "pi" : "Shell";
       term.writeln(`\r\n── ${label} 已退出，可从标签栏新建终端 ──`);
       updateTitle();
       setTerminalRunning(tab, false);
@@ -244,7 +258,13 @@ async function openTab(p: Project, kind: TerminalTab["kind"], dir: string, { sav
     void tab.ready.then(() => tab.ended ? undefined : invoke("pty_resize", { id, cols, rows }))
       .catch(error => explorerMessage(`终端尺寸更新失败：${error}`, true));
   });
-  tab.ready = invoke<void>("pty_spawn", { id, kind, cols: term.cols, rows: term.rows, cwd: ssh && !p.remote ? null : dir, piPath, wsl, ssh, sessionId: wsl && sessionId ? wslLocation(sessionId)?.path ?? sessionId : sessionId, onData });
+  // Codex owns its session IDs. Open the picker on restore instead of guessing the latest thread.
+  const codex = kind === "codex" ? { path: cliPath, resume: !!(restoring || resumeCodex), inline: codexInline() } : undefined;
+  tab.ready = invoke<void>("pty_spawn", {
+    id, kind, cols: term.cols, rows: term.rows, cwd: ssh && !p.remote ? null : dir, wsl, ssh, codex,
+    piPath: kind === "pi" ? cliPath : null,
+    sessionId: wsl && sessionId ? wslLocation(sessionId)?.path ?? sessionId : sessionId, onData,
+  });
   try {
     await tab.ready;
     if (kind !== "pi" && !tab.ended) setTerminalRunning(tab, true);
@@ -260,7 +280,9 @@ async function openTab(p: Project, kind: TerminalTab["kind"], dir: string, { sav
     } else if (cur === p) renderTabs();
     save();
     if (p !== cur) return;
-    explorerMessage(ssh ? `无法启动 SSH：${error}。请检查系统 OpenSSH 客户端和连接参数。` : `无法启动 ${kind}：${error}。可在设置中检查 pi 路径。`, true);
+    const hint = ssh ? "请检查系统 OpenSSH 客户端和连接参数。" : wsl ? "请检查 WSL 发行版和启动目录。" :
+      kind === "shell" ? "请检查启动目录。" : `可在设置中检查 ${label} 路径。`;
+    explorerMessage(`无法启动 ${label}：${error}。${hint}`, true);
     return;
   }
   return tab;
@@ -430,9 +452,10 @@ async function switchProject(p: Project) {
       }
       save();
     }
-  } else if (p.startPi) {
-    p.startPi = false;
-    await openTab(p, "pi", p.path);
+  } else if (p.startTerminal) {
+    p.startTerminal = false;
+    const kind = startupTerminal();
+    if (kind !== "none") await openTab(p, kind, p.path);
   }
 }
 
@@ -440,7 +463,7 @@ async function openProject(path: string) {
   const existing = projects.find((p) => !p.remote && p.path === path);
   if (existing) { await switchProject(existing); return; }
   const chip = document.createElement("div");
-  const p: Project = { path, tabs: [], active: null, dir: path, startPi: true, chip };
+  const p: Project = { path, tabs: [], active: null, dir: path, startTerminal: true, chip };
   projects.push(p);
   await switchProject(p);
 }
@@ -761,6 +784,7 @@ function renderEmptyWorkspace() {
     hint.textContent = "从左侧打开文件，或在当前目录新建终端。";
     action("打开文件", () => void pickFile());
     action("新建 pi", () => void openTab(p, "pi", cwd || p.path));
+    action("新建 Codex", () => void openTab(p, "codex", cwd || p.path));
     action("新建 Shell", () => void openTab(p, "shell", cwd || p.path));
   }
 }
@@ -769,12 +793,12 @@ function renderTabs() {
   renderEmptyWorkspace();
   if (!cur) { $("tabs").replaceChildren(); return; }
   const p = cur;
-  const add = (label: string, title: string, kind: "pi" | "shell") => {
+  const add = (label: string, title: string, kind: "pi" | "codex" | "shell", resumeCodex = false) => {
     const b = document.createElement("button");
     b.className = "add";
     b.textContent = label;
     b.title = title;
-    b.onclick = () => void openTab(p, kind, cwd || p.path);
+    b.onclick = () => void openTab(p, kind, cwd || p.path, { resumeCodex });
     return b;
   };
   const ssh = document.createElement("button");
@@ -812,7 +836,9 @@ function renderTabs() {
   };
   renderBar("tabs", p.tabs.map(t => t.tabEl),
     add("+ pi", "在资源管理器当前目录新开 pi", "pi"),
+    add("+ Codex", "在当前目录启动 Codex CLI · Shift+Enter 换行", "codex"),
     add("+ shell", "在资源管理器当前目录新开 Shell", "shell"), ssh, resume,
+    add("恢复 Codex", "打开 Codex 原生会话选择器", "codex", true),
   );
 }
 
@@ -833,10 +859,15 @@ window.addEventListener("shortcuts-changed", () => { renderProjects(); updateSho
 window.addEventListener("keydown", (ev) => {
   if (ev.repeat || ev.isComposing || ev.keyCode === 229 || document.querySelector("dialog[open]")) return;
   const p = cur;
+  const codex = p?.active?.kind === "codex" && !p.active.ended && p.active.el.contains(document.activeElement) ? p.active : null;
+  // Preserve native line editing while respecting explicitly reassigned tcli shortcuts.
+  if (codex && ((shortcutLabel("closeTab") === "Ctrl+W" && matchesShortcut(ev, "closeTab")) ||
+      (shortcutLabel("openProject") === "Ctrl+O" && matchesShortcut(ev, "openProject")))) return;
   let run: (() => void) | undefined;
   if (matchesShortcut(ev, "settings")) run = openSettings;
   else if (matchesShortcut(ev, "openProject")) run = () => { void pickProject(); };
   else if (matchesShortcut(ev, "newPi") && p && !p.remote) run = () => { void openTab(p, "pi", cwd || p.path); };
+  else if (matchesShortcut(ev, "newCodex") && p && !p.remote) run = () => { void openTab(p, "codex", cwd || p.path); };
   else if (matchesShortcut(ev, "newShell") && p) run = () => { void openTab(p, p.ssh ? "ssh" : "shell", cwd || p.path, { ssh: p.ssh }); };
   else if (matchesShortcut(ev, "closeTab") && p) {
     const tab = p.active;
@@ -852,6 +883,10 @@ window.addEventListener("keydown", (ev) => {
   else if (matchesShortcut(ev, "nextTab") && p && p.tabs.length > 1 && p.active) {
     run = () => selectTab(p.tabs[(p.tabs.indexOf(p.active!) + 1) % p.tabs.length]);
   }
+  if (!run && codex && ev.ctrlKey && ev.shiftKey && !ev.altKey && !ev.metaKey) {
+    if (ev.key.toLowerCase() === "w" && shortcutLabel("closeTab") === "Ctrl+W") run = () => void closeTab(codex);
+    if (ev.key.toLowerCase() === "o" && shortcutLabel("openProject") === "Ctrl+O") run = () => void pickProject();
+  }
   if (run) { ev.preventDefault(); ev.stopPropagation(); run(); }
 }, { capture: true });
 
@@ -862,7 +897,7 @@ async function start() {
   for (const path of saved.workspaces?.map(p => p.path) ?? saved.paths ?? []) {
     try { await invoke("list_dir", { path }); } catch { continue; }
     const pending = saved.workspaces?.find(p => p.path === path);
-    projects.push({ path, tabs: [], active: null, dir: pending?.dir || path, pending, startPi: !pending, chip: document.createElement("div") });
+    projects.push({ path, tabs: [], active: null, dir: pending?.dir || path, pending, startTerminal: !pending, chip: document.createElement("div") });
   }
   if (!projects.length) {
     await openProject(await invoke<string>("home_dir"));
@@ -1066,6 +1101,7 @@ function showExplorerMenu(event: MouseEvent) {
     () => directory ? tree ? tree.toggle(path) : loadDir(path) : openFile(path));
   action("插入路径到终端", () => insertPath(path), !!cur.active && cur.active.kind !== "file" && !cur.active.ended);
   if (!cur.remote) {
+    if (directory) action("在此目录新建 Codex", () => openTab(project, "codex", path));
     action(directory ? "在资源管理器中打开" : "在资源管理器中定位", () => revealInExplorer(path));
     action("选择文件打开…", pickFile);
   }

@@ -15,7 +15,7 @@ const source = readFileSync(new URL("../src/terminal-input.ts", import.meta.url)
 const { attachTerminalInput } = await import("data:text/javascript;base64," + Buffer.from(stripTypeScriptTypes(source)).toString("base64"));
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
-function setup(kind = "pi", allowRemoteCopy) {
+function setup(kind = "pi", options = {}) {
   const el = new EventTarget();
   el.isConnected = true;
   el.hiddenTab = false;
@@ -30,7 +30,7 @@ function setup(kind = "pi", allowRemoteCopy) {
       return { dispose: () => { released = true; } };
     } },
   };
-  const dispose = attachTerminalInput(term, el, kind, message => errors.push(message), allowRemoteCopy);
+  const dispose = attachTerminalInput(term, el, kind, message => errors.push(message), options);
   const event = (type, fields = {}) => {
     const e = new Event(type, { cancelable: true });
     Object.assign(e, { ctrlKey: false, shiftKey: false, altKey: false, metaKey: false, ...fields });
@@ -86,6 +86,51 @@ test("modified pi keys stay distinct and IME confirmation is untouched", () => {
   pi.dispose();
 });
 
+test("Codex keeps Enter, Tab, interrupt and IME native while distinguishing newline and editing keys", () => {
+  for (const nativeWindows of [true, false]) {
+    const cli = setup("codex", { nativeWindows });
+    assert.equal(cli.key("Enter"), false);
+    assert.equal(cli.key("Tab"), false);
+    assert.equal(cli.key("c", { ctrlKey: true }), false);
+    assert.equal(cli.key("Enter", { shiftKey: true, isComposing: true }), false);
+    assert.equal(cli.key("w", { ctrlKey: true, keyCode: 229 }), false);
+    assert.equal(cli.key("Enter", { shiftKey: true }), true);
+    assert.equal(cli.key("j", { ctrlKey: true }), true);
+    assert.equal(cli.key("w", { ctrlKey: true }), true);
+    assert.equal(cli.key("o", { ctrlKey: true }), true);
+    assert.deepEqual(cli.inputs, ["\x1b[13;2u", nativeWindows ? "\x1b[13;2u" : "\x1b[106;5u", "\x17", "\x0f"]);
+    cli.dispose();
+  }
+});
+
+test("Windows Codex text paste cannot submit or queue a line, including browser paste", async () => {
+  const cli = setup("codex", { nativeWindows: true });
+  cli.key("v", { ctrlKey: true });
+  assert.deepEqual(cli.inputs, ["\x16"]);
+  cli.key("V", { ctrlKey: true, shiftKey: true });
+  cli.event("contextmenu");
+  cli.key("Insert", { shiftKey: true });
+  await tick();
+  assert.deepEqual(cli.pastes, Array(3).fill("第一行\x1b[13;2u第二行"));
+  const clipboardData = { getData: type => type === "text/plain" ? "a\r\nb\rc\nd\t🚀\x1b[201~\x03" : "" };
+  assert.equal(cli.event("paste", { clipboardData }), true);
+  assert.equal(cli.pastes.at(-1), "a\x1b[13;2ub\x1b[13;2uc\x1b[13;2ud    🚀[201~");
+  cli.dispose();
+  assert.equal(cli.event("paste", { clipboardData }), false);
+});
+
+test("WSL Codex keeps bracketed paste text and the native image shortcut separate", async () => {
+  const cli = setup("codex");
+  cli.key("v", { ctrlKey: true });
+  cli.key("v", { ctrlKey: true, altKey: true });
+  await tick();
+  assert.deepEqual(cli.inputs, ["\x1b[118;7u"]);
+  assert.deepEqual(cli.pastes, ["第一行\n第二行"]);
+  cli.event("paste", { clipboardData: { getData: () => "a\t\r\nb\x1b[201~\x00" } });
+  assert.equal(cli.pastes.at(-1), "a\t\r\nb[201~");
+  cli.dispose();
+});
+
 test("delayed paste does not steal focus or write to a disposed tab", async () => {
   let resolve;
   readClipboard = () => new Promise(done => { resolve = done; });
@@ -116,7 +161,7 @@ test("SSH asks once per foreground tab and never answers clipboard queries", asy
   let prompts = 0;
   const request = "c;" + Buffer.from("远端\n回复").toString("base64");
   for (const granted of [false, true]) {
-    const ssh = setup("ssh", async () => { prompts++; return granted; });
+    const ssh = setup("ssh", { allowRemoteCopy: async () => { prompts++; return granted; } });
     const before = copied.length;
     ssh.osc("c;?");
     ssh.el.hiddenTab = true;
@@ -137,7 +182,7 @@ test("SSH asks once per foreground tab and never answers clipboard queries", asy
 });
 
 test("closing SSH during confirmation cancels the write", async () => {
-  const ssh = setup("ssh", async () => true);
+  const ssh = setup("ssh", { allowRemoteCopy: async () => true });
   const count = copied.length;
   ssh.osc("c;YQ==");
   ssh.dispose();

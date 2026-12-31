@@ -9,7 +9,7 @@ mod wsl;
 mod windows_pty;
 mod magpie;
 mod files;
-mod pi;
+mod cli;
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -220,7 +220,7 @@ fn main() {
             ssh::ssh_hosts, askpass::ssh_answer, remote::remote_connect, remote::remote_close, remote::remote_list,
             remote::remote_read, remote::remote_pdf, remote::remote_save, remote::remote_upload,
             pty::pty_spawn, pty::pty_write, pty::pty_resize, pty::pty_close, list_dir, sys_snapshot, kill_process, home_dir,
-            wsl::wsl_home, check_app_update, open_web_url, pi::detect_pi, pi::install_pi,
+            wsl::wsl_home, check_app_update, open_web_url, cli::detect_pi, cli::install_pi, cli::detect_codex,
             magpie::magpie_routes, files::read_file, files::read_pdf, files::save_file, files::copy_dropped_file, files::open_in_explorer
         ])
         .run(tauri::generate_context!())

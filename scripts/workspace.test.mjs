@@ -24,15 +24,17 @@ async function workspace(t, options = {}) {
   page.on("pageerror", error => errors.push(error.message));
   t.after(async () => { await page.close(); assert.deepEqual(errors, []); });
   await page.goto(server.resolvedUrls.local[0], { timeout: 60_000 });
-  await page.evaluate(async ({ mode = "list", files = ["first.txt"], dir = "/demo", active = 0, delayedRead }) => {
+  await page.evaluate(async ({ mode = "list", files = ["first.txt"], savedTabs, dir = "/demo", active = 0, delayedRead }) => {
     const { mockIPC, mockWindows } = await import("/node_modules/@tauri-apps/api/mocks.js");
     mockWindows("main");
     localStorage.setItem("tcli.explorer-mode", mode);
     localStorage.setItem("tcli.projects", JSON.stringify({ workspaces: [
-      { path: "/demo", dir, active, tabs: files.map(name => ({ kind: "file", path: `/demo/${name}` })) },
+      { path: "/demo", dir, active, tabs: savedTabs ?? files.map(name => ({ kind: "file", path: `/demo/${name}` })) },
       { path: "/other", dir: "/other", active: -1, tabs: [] },
     ] }));
     window.writes = [];
+    window.codexChecks = [];
+    window.sendOutput = text => window.pty.onData.onmessage(new TextEncoder().encode(text).buffer);
     window.block = key => { window[key] = new Promise(resolve => { window.release = resolve; }); };
     if (delayedRead) window.block("read");
     mockIPC(async (cmd, args) => {
@@ -40,7 +42,7 @@ async function workspace(t, options = {}) {
         case "plugin:app|version": return "test";
         case "magpie_routes": return [];
         case "sys_snapshot": return { cores: [1, 2], mem_used: 1, mem_total: 2, swap_used: 0, swap_total: 0, uptime: 10, proc_count: 0, procs: [] };
-        case "plugin:dialog|open": return args.options.directory ? "/demo" : "/other/external.txt";
+        case "plugin:dialog|open": return args.options.directory ? window.projectDir ?? "/demo" : "/other/external.txt";
         case "ssh_hosts": return [];
         case "remote_connect": return "/demo";
         case "remote_list": case "list_dir":
@@ -60,7 +62,12 @@ async function workspace(t, options = {}) {
           if (window.failSave) throw new Error("file changed");
           return `v${window.writes.length}`;
         case "detect_pi": return "pi";
+        case "detect_codex":
+          window.codexChecks.push(args.path);
+          if (window.missingCodex && !args.path) throw new Error("Codex CLI missing");
+          return args.path || "/bin/codex";
         case "pty_spawn": window.pty = args; return;
+        case "open_web_url": window.openedUrl = args.url; return;
         case "pty_write": window.sent = args.data; return;
         case "pty_close": case "pty_resize": return;
         default: throw new Error(`Unexpected IPC ${cmd}`);
@@ -193,6 +200,7 @@ test("SSH projects keep local file controls hidden and use their own file servic
   await page.locator("#ssh-destination").fill("test-host");
   await page.locator("#ssh-dialog .primary").click();
   await page.locator("#files[role=tree]").waitFor();
+  assert.equal(await page.locator("#tabs, #empty-workspace").getByText(/Codex/).count(), 0);
   assert.ok(await page.locator("#file-open").isHidden());
   assert.ok(await page.locator("#dir-up").isHidden());
   await page.locator('#files [data-name="second.txt"]').click();
@@ -238,6 +246,122 @@ test("empty projects stay empty and an exited shell no longer accepts input", as
   assert.equal(await page.locator("#projects .running").count(), 0);
   await page.keyboard.press("Control+w");
   await page.locator("#empty-workspace").waitFor();
+});
+
+test("Codex opens in the selected directory, preserves native shortcuts and resumes via the picker", async t => {
+  const page = await workspace(t, { files: [] });
+  await page.locator('#files [data-name="folder"]').click({ button: "right" });
+  await page.getByRole("menuitem", { name: "在此目录新建 Codex" }).click();
+  await page.locator("#tabs .running").waitFor();
+  assert.deepEqual(await page.evaluate(() => {
+    const { kind, cwd, codex, sessionId } = window.pty;
+    return { kind, cwd, codex, sessionId };
+  }), { kind: "codex", cwd: "/demo/folder", codex: { path: "/bin/codex", resume: false, inline: false }, sessionId: undefined });
+  await page.keyboard.press("Control+w");
+  await page.waitForFunction(() => window.sent === "\x17");
+  await page.keyboard.press("Control+o");
+  await page.waitForFunction(() => window.sent === "\x0f");
+  await page.keyboard.press("Shift+Enter");
+  await page.waitForFunction(() => window.sent === "\x1b[13;2u");
+  await page.keyboard.press("Control+Shift+w");
+  await page.locator("#empty-workspace").waitFor();
+  await page.locator("#tabs").getByText("恢复 Codex").click();
+  await page.locator("#tabs .running").waitFor();
+  assert.deepEqual(await page.evaluate(() => [window.pty.cwd, window.pty.codex.resume]), ["/demo", true]);
+  await page.evaluate(() => window.sendOutput(""));
+  await page.locator("#tabs .on", { hasText: "已退出" }).waitFor();
+  await page.keyboard.press("Control+w");
+  await page.locator("#empty-workspace").waitFor();
+});
+
+test("Codex renders a fullscreen TUI, resizes, and preserves a manual tab name over OSC titles", async t => {
+  const page = await workspace(t, { files: [] });
+  await page.locator("#empty-workspace").getByText("新建 Codex").click();
+  await page.locator("#tabs .running").waitFor();
+  await page.evaluate(() => window.sendOutput("\x1b[?1049h\x1b]2;原生标题\x07\x1b[1;1H› 中文 🚀"));
+  const title = page.locator("#tabs .on .t");
+  await page.locator(".xterm-rows", { hasText: "中文 🚀" }).waitFor();
+  assert.equal(await title.textContent(), "Codex · 原生标题");
+  const before = await page.locator(".xterm-screen").boundingBox();
+  await page.setViewportSize({ width: 900, height: 550 });
+  await page.waitForFunction(width => document.querySelector(".xterm-screen").getBoundingClientRect().width < width, before.width);
+  assert.ok(await page.locator(".xterm-screen").evaluate(el => el.getBoundingClientRect().bottom <= document.querySelector("#terms").getBoundingClientRect().bottom + 1));
+  await title.click({ button: "right" });
+  await page.locator("#tab-name").fill("调试任务");
+  await page.locator("#rename-tab .primary").click();
+  await page.locator("#tabs .t", { hasText: "调试任务" }).waitFor();
+  await page.evaluate(() => window.sendOutput("\x1b[?1049l\x1b]2;更新标题\x07回到行内"));
+  await page.locator(".xterm-rows", { hasText: "回到行内" }).waitFor();
+  assert.equal(await title.textContent(), "Codex · 调试任务");
+  assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem("tcli.projects")).workspaces[0].tabs),
+    [{ kind: "codex", name: "调试任务", dir: "/demo" }]);
+});
+
+test("Codex mouse reporting owns plain link clicks until Shift is held, pi keeps plain links", async t => {
+  for (const cli of ["Codex", "pi"]) {
+    const page = await workspace(t, { files: [] });
+    await page.locator("#tabs").getByText(`+ ${cli}`, { exact: true }).click();
+    await page.locator(".xterm-screen").waitFor();
+    const url = "https://example.org/demo";
+    await page.evaluate(url => window.sendOutput("\x1b[?1049h\x1b[?1003h\x1b[?1006h\x1b[1;1H" + url), url);
+    const row = page.locator(".xterm-rows > div", { hasText: url });
+    const box = await row.boundingBox();
+    const x = box.x + 36, y = box.y + box.height / 2;
+    await page.mouse.move(x, y);
+    await page.locator(".xterm-cursor-pointer").waitFor();
+    await page.mouse.click(x, y);
+    if (cli === "Codex") {
+      assert.equal(await page.evaluate(() => window.openedUrl), undefined);
+      await page.keyboard.down("Shift");
+      await page.mouse.click(x, y);
+      await page.keyboard.up("Shift");
+    }
+    assert.equal(await page.evaluate(() => window.openedUrl), url);
+  }
+});
+
+test("restoring a WSL Codex tab opens the native picker without checking the Windows CLI", async t => {
+  const dir = "\\\\wsl.localhost\\Ubuntu\\home\\user\\test project";
+  const page = await workspace(t, { dir, savedTabs: [{ kind: "codex", dir, name: "WSL" }] });
+  await page.locator("#tabs .running").waitFor();
+  assert.deepEqual(await page.evaluate(() => [window.codexChecks, window.pty.wsl, window.pty.codex]),
+    [[], { distribution: "Ubuntu", path: "/home/user/test project" }, { path: null, resume: true, inline: false }]);
+  assert.equal(await page.locator("#tabs .on .t").textContent(), "Codex · WSL");
+});
+
+test("a missing Codex launcher can be cancelled or set independently of pi", async t => {
+  const page = await workspace(t, { files: [] });
+  await page.evaluate(() => { window.missingCodex = true; localStorage.setItem("tcli.pi-path", "pi.cmd"); });
+  await page.locator("#tabs").getByText("+ Codex").click();
+  const prompt = page.locator("dialog[open]", { hasText: "配置 Codex CLI" });
+  await prompt.getByText(/Codex CLI missing/).waitFor();
+  assert.equal(await prompt.getByText("一键安装").count(), 0);
+  await prompt.getByText("取消").click();
+  await prompt.waitFor({ state: "detached" });
+  assert.equal(await page.locator("#tabs .tab").count(), 0);
+  await page.locator("#tabs").getByText("+ Codex").click();
+  const path = "C:\\Program Files\\Codex & Tools\\codex.cmd";
+  await prompt.getByLabel("Codex CLI 启动文件路径").fill(path);
+  await prompt.getByText("检测并保存").click();
+  await page.locator("#tabs .running").waitFor();
+  assert.deepEqual(await page.evaluate(() => [window.pty.codex.path, localStorage.getItem("tcli.codex-path"), localStorage.getItem("tcli.pi-path")]), [path, path, "pi.cmd"]);
+});
+
+test("Codex startup, inline mode and binding apply to new terminals", async t => {
+  const page = await workspace(t, { files: [] });
+  await page.locator("#settings").click();
+  const settings = page.locator(".settings-dialog");
+  await settings.getByLabel("新工程默认终端").selectOption("codex");
+  await settings.getByLabel("Codex 显示模式").selectOption("inline");
+  await settings.getByLabel("新建 Codex 终端").press("Control+Shift+y");
+  await settings.locator(".primary").click();
+  await page.keyboard.press("Control+Shift+y");
+  await page.locator("#tabs .running").waitFor();
+  assert.deepEqual(await page.evaluate(() => window.pty.codex), { path: "/bin/codex", resume: false, inline: true });
+  await page.evaluate(() => { window.projectDir = "/new"; });
+  await page.keyboard.press("Control+Shift+o");
+  await page.waitForFunction(() => window.pty.cwd === "/new");
+  assert.equal(await page.evaluate(() => window.pty.kind), "codex");
 });
 
 test("file picker reuses its tab and closing all projects leaves working open actions", async t => {

@@ -33,6 +33,35 @@ SSH 使用本机的 `ssh`，包括在 WSL 工程中。每次连接打开独立�
 
 文件树和编辑器直接访问选中的目录。Shell 标签在对应发行版的当前目录启动。pi 标签通过该发行版的交互式 Bash 启动 `pi`，请先确认在其中能运行 `pi --version`。恢复 pi 会话时，选择同一发行版中的 `.jsonl` 文件。
 
+## Codex CLI
+
+在本地或 WSL 工程中点击「+ Codex」，从文件浏览器的当前目录启动 Codex。也可以右键文件夹，选择「在此目录新建 Codex」。在「设置 → 新工程默认终端」中可以选择 pi、Codex、Shell 或不自动新建。默认仍为 pi，已保存的工程按原有标签恢复。
+
+点击「恢复 Codex」会运行 `codex resume`。重新打开有 Codex 标签的工程时，每个标签都会在原目录打开原生会话选择器。用 ↑ / ↓ 选择会话，按 Enter 恢复，按 Esc 开始新会话。tcli 保存目录和手动命名的标签，会话内容由 Codex 管理。
+
+### 启动文件
+
+- 在「设置 → Codex CLI 路径…」选择可执行文件或 npm 启动脚本，如 `codex.exe`、`codex.cmd`。手动路径优先，留空并保存可恢复自动检测。启动参数不能写在路径中。
+- 自动检测会检查 PATH、`~/.local/bin`、`~/.cargo/bin` 和 Windows 的 npm 用户目录。在 Windows 上还会查找 Microsoft Store 版 Codex 桌面应用中的 `app\resources\codex.exe`，最后检查本地后台服务安装的 CLI。桌面应用内的 CLI 使用 `--no-daemon` 独立启动。
+- WSL 工程使用对应发行版里的 `codex`，通过交互式 Bash 加载 PATH，并检查 `~/.local/bin/codex`。本机的 Windows 启动文件设置对 WSL 无效。
+- tcli 不捆绑 Codex。可以在目标环境中运行 `npm install -g @openai/codex` 安装，用 `codex --version` 检查。登录、权限审批、模型和快捷键配置由当前环境的 Codex 处理。
+
+### 显示和操作
+
+「设置 → Codex 显示模式」默认跟随 Codex 原生设置。切换到「行内显示」后，新标签会使用 `--no-alt-screen`，可以在终端里回滚查看历史。全屏时滚轮和鼠标事件由 Codex 处理。按住 Shift 拖选可以使用终端选区，Shift+点击网页链接可用系统浏览器打开。标签跟随 Codex 的终端标题，右键设置的名称优先。
+
+| 操作 | 默认按键 |
+| --- | --- |
+| 查看原生快捷键、命令菜单、引用文件 | 在空输入框按 `?`、`/`、`@` |
+| 换行 | Shift+Enter 或 Ctrl+J |
+| 删除前一个词、搜索输入历史 | Ctrl+W、Ctrl+R |
+| 查看对话记录 | Ctrl+T |
+| 粘贴文本 | 右键、Ctrl+Shift+V 或 Shift+Insert，WSL 也可使用 Ctrl+V |
+| 让 Codex 从剪贴板粘贴图片 | Windows 按 Ctrl+V，WSL 按 Ctrl+Alt+V，需要当前环境支持读取图片 |
+| 关闭标签、打开工程 | Codex 输入框聚焦时按 Ctrl+Shift+W、Ctrl+Shift+O，Ctrl+W 和 Ctrl+O 交给 Codex |
+
+Windows 本机粘贴多行文本时，tcli 把换行转成 Shift+Enter，把制表符展开成四个空格，避免回车或 Tab 触发提交。WSL 保留原生括号粘贴。若在 tcli 中自定义快捷键，自定义绑定优先。
+
 ## pi 安装与路径
 
 tcli 使用本机安装的 pi。新建 pi 标签前会检测 PATH、官方默认安装目录及 Windows 的 npm 用户目录；未找到时会打开配置窗口，可手动输入或选择 pi 启动文件（如 `pi.cmd`、`pi.exe`），也可点击“一键安装”。已保存的自定义路径优先使用，留空并保存可恢复自动检测。“设置 → pi 路径与安装…”可随时修改配置。
@@ -61,9 +90,9 @@ npm run dev
 
 开发模式运行 `target/debug/tcli.exe`，修改 Rust 或 Cargo 配置会触发自动重启，适合调试，且不检查更新。日常任务请使用安装版。
 
-运行 `npm run test:ui` 可在无头浏览器中检查工程切换、文件树、标签恢复、保存冲突与终端退出等流程。测试模拟桌面端接口，使用临时浏览器环境，无需 SSH 主机或 pi 账号。Windows 默认使用已安装的 Edge，其他平台默认使用 Chrome。可用环境变量 `TCLI_BROWSER` 指定 Playwright 浏览器通道，例如 `chrome` 或 `msedge`。
+运行 `npm run test:ui` 可在无头浏览器中检查工程切换、文件树、标签恢复、保存冲突、Codex 启动与显示、终端退出等流程。测试模拟桌面端接口，使用临时浏览器环境，无需 SSH 主机、pi 或 Codex 账号。Windows 默认使用已安装的 Edge，其他平台默认使用 Chrome。可用环境变量 `TCLI_BROWSER` 指定 Playwright 浏览器通道，例如 `chrome` 或 `msedge`。
 
-终端输入回归检查：`npm run test:terminal`（Node.js 22.13+）。覆盖复制、粘贴、组合键、输入法确认、异步粘贴与标签释放、OSC 52。
+运行 `npm run test:terminal`（Node.js 22.13+）检查复制、粘贴、组合键、输入法确认、异步粘贴与标签释放、OSC 52，以及 Windows 和 WSL 的 Codex 输入差异。
 
 Windows PTY 回归检查：`cargo test --manifest-path src-tauri/Cargo.toml --test conpty_mouse`。通过真实 PowerShell、Node.js 和 ConPTY 验证全屏鼠标模式、上下滚轮、拖选及模式恢复；不需要 pi 账号或模型请求。
 
@@ -104,7 +133,7 @@ tcli 按 pi 自身的设置启动界面（新版 pi 默认全屏），可在 pi 
 - pi 中的 Ctrl+V：交给 pi 处理图片或文本粘贴；shell 中的 Ctrl+V 粘贴文本。
 - pi 中的 Shift+Enter：换行；Enter 提交。带修饰键的 Enter、Ctrl+Shift+字母及 Ctrl+- 会保留各自的键码，具体动作由 pi 的快捷键配置决定。Ctrl+X 或 `/copy` 复制回复，支持 pi 发出的 OSC 52 剪贴板写入。
 - SSH 前台标签首次收到 OSC 52 复制请求时会询问是否允许远端写入本机剪贴板。选择只对当前标签有效。允许后远端程序可以覆盖剪贴板，请仅对可信主机开启。拒绝后仍可按住 Shift 拖选，再按 Ctrl+Shift+C 复制。
-- 新建的 WSL 终端会设置 `PI_CLIPBOARD_OSC52=1`，让支持该选项的 pi 将复制的文本发回 tcli。终端不会响应 OSC 52 剪贴板读取请求。
+- 新建的 WSL pi 和 Shell 标签会设置 `PI_CLIPBOARD_OSC52=1`，让支持该选项的 pi 将复制的文本发回 tcli。终端不会响应 OSC 52 剪贴板读取请求。
 
 剪贴板读取期间切换标签不会抢回焦点，关闭标签会取消尚未送入终端的粘贴。终端当前支持真彩色，但未接入内联图片显示；Ctrl+V 将图片交给 pi 的功能与终端内显示图片是两项独立能力。
 
@@ -112,9 +141,9 @@ tcli 按 pi 自身的设置启动界面（新版 pi 默认全屏），可在 pi 
 
 ## 快捷键设置
 
-默认按 Ctrl+O 打开工程，按 Ctrl+W 关闭当前 pi、shell 或文件标签。关闭最后一个标签后，再按 Ctrl+W 关闭空工程。
+默认按 Ctrl+O 打开工程，按 Ctrl+W 关闭当前标签。Codex 输入框聚焦时，使用上文的 Ctrl+Shift+O 与 Ctrl+Shift+W。关闭最后一个标签后，再按 Ctrl+W 关闭空工程。
 
-点击右下角“设置”或按 Ctrl+, 打开快捷键设置。支持自定义打开工程、新建 pi／shell 终端、关闭标签、切换标签、保存文件、打开资源管理器、打开设置和结束进程的快捷键。
+点击右下角“设置”或按 Ctrl+, 打开快捷键设置。支持自定义打开工程、新建 pi／Codex／shell 终端、关闭标签、切换标签、保存文件、打开资源管理器、打开设置和结束进程的快捷键。
 
 点击输入框后按下所需组合键，Backspace／Delete 可清空绑定；保存前会检查重复绑定，也可恢复默认。除结束进程外，组合键需要包含 Ctrl、Alt 或 Meta。保存后立即生效，设置保存在本机，重启后保留。
 

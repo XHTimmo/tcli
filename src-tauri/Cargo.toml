@@ -1,6 +1,6 @@
 [package]
 name = "tcli"
-version = "0.4.15"
+version = "0.4.16"
 edition = "2021"
 
 [build-dependencies]
@@ -23,6 +23,7 @@ tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
 libloading = "0.7.4"
+windows = { version = "0.62", features = ["ApplicationModel", "Management_Deployment"] }
 
 [profile.release]
 opt-level = "s"

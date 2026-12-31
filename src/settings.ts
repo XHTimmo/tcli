@@ -1,8 +1,9 @@
-import { configurePi } from "./pi";
+import { configureCli } from "./cli";
 
 export const shortcutActions = [
   { id: "openProject", label: "打开工程", defaultKey: "Ctrl+O" },
   { id: "newPi", label: "新建 pi 终端", defaultKey: "Ctrl+Shift+T" },
+  { id: "newCodex", label: "新建 Codex 终端", defaultKey: "" },
   { id: "newShell", label: "新建 shell 终端", defaultKey: "" },
   { id: "closeTab", label: "关闭当前标签或空工程", defaultKey: "Ctrl+W" },
   { id: "nextTab", label: "切换到下一个标签", defaultKey: "Ctrl+Shift+Tab" },
@@ -15,6 +16,13 @@ export type ShortcutAction = typeof shortcutActions[number]["id"];
 type Bindings = Record<ShortcutAction, string>;
 const storageKey = "tcli.shortcuts";
 const explorerModeKey = "tcli.explorer-mode";
+const startupKey = "tcli.startup-terminal";
+const codexModeKey = "tcli.codex-screen";
+export function startupTerminal() {
+  const saved = localStorage.getItem(startupKey);
+  return saved === "codex" || saved === "shell" || saved === "none" ? saved : "pi";
+}
+export function codexInline() { return localStorage.getItem(codexModeKey) === "inline"; }
 export function explorerMode(): "list" | "tree" {
   return localStorage.getItem(explorerModeKey) === "tree" ? "tree" : "list";
 }
@@ -62,11 +70,34 @@ export function openSettings() {
   browserMode.append(new Option("列表（逐级进入目录）", "list"), new Option("树状（展开 / 折叠文件夹）", "tree"));
   browserMode.value = explorerMode();
   browserLabel.append(browserMode);
+  const startupLabel = document.createElement("label");
+  startupLabel.className = "browser-setting";
+  startupLabel.textContent = "新工程默认终端";
+  const startup = document.createElement("select");
+  startup.append(new Option("pi", "pi"), new Option("Codex", "codex"), new Option("Shell", "shell"), new Option("不自动新建", "none"));
+  startup.value = startupTerminal();
+  startupLabel.append(startup);
+  const codexLabel = document.createElement("label");
+  codexLabel.className = "browser-setting";
+  codexLabel.textContent = "Codex 显示模式";
+  const codexMode = document.createElement("select");
+  codexMode.append(new Option("跟随 Codex 原生设置", "native"), new Option("行内显示（保留终端滚动历史）", "inline"));
+  codexMode.value = codexInline() ? "inline" : "native";
+  codexLabel.append(codexMode);
+  const codexHelp = document.createElement("p");
+  codexHelp.className = "dim";
+  codexHelp.textContent = "Codex 输入框默认使用 Ctrl+W 删词，Ctrl+O 交给 Codex。此时按 Ctrl+Shift+W 关闭标签，Ctrl+Shift+O 打开工程。自定义快捷键优先。";
   const shortcutTitle = document.createElement("h4");
   shortcutTitle.textContent = "快捷键";
   const piButton = document.createElement("button");
   piButton.textContent = "pi 路径与安装…";
-  piButton.onclick = () => { void configurePi(); };
+  piButton.onclick = () => { void configureCli("pi"); };
+  const codexButton = document.createElement("button");
+  codexButton.textContent = "Codex CLI 路径…";
+  codexButton.onclick = () => { void configureCli("codex"); };
+  const cliButtons = document.createElement("div");
+  cliButtons.className = "cli-buttons";
+  cliButtons.append(piButton, codexButton);
   const help = document.createElement("p");
   help.className = "dim";
   help.textContent = "点击输入框后按下快捷键。Backspace / Delete 清除，Esc 取消设置。除结束进程外，快捷键需包含 Ctrl、Alt 或 Meta。";
@@ -117,6 +148,8 @@ export function openSettings() {
   button("恢复默认", () => {
     Object.assign(draft, defaults());
     browserMode.value = "list";
+    startup.value = "pi";
+    codexMode.value = "native";
     inputs.forEach((input, id) => { input.value = draft[id]; });
     message.textContent = "";
   });
@@ -135,6 +168,8 @@ export function openSettings() {
     try {
       localStorage.setItem(storageKey, JSON.stringify({ version: 2, bindings: draft }));
       localStorage.setItem(explorerModeKey, browserMode.value);
+      localStorage.setItem(startupKey, startup.value);
+      localStorage.setItem(codexModeKey, codexMode.value);
     }
     catch { message.textContent = "无法保存设置，请检查本机存储是否可用。"; return; }
     bindings = { ...draft };
@@ -142,7 +177,7 @@ export function openSettings() {
     if (modeChanged) window.dispatchEvent(new Event("explorer-mode-changed"));
     dialog.close();
   }).className = "primary";
-  dialog.append(title, browserLabel, piButton, shortcutTitle, help, form, message, actions);
+  dialog.append(title, browserLabel, startupLabel, codexLabel, cliButtons, codexHelp, shortcutTitle, help, form, message, actions);
   dialog.onclose = () => dialog.remove();
   document.body.append(dialog);
   dialog.showModal();

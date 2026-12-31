@@ -4145,7 +4145,7 @@ dependencies = [
 
 [[package]]
 name = "tcli"
-version = "0.4.15"
+version = "0.4.16"
 dependencies = [
  "base64 0.23.1",
  "libloading",
@@ -4162,6 +4162,7 @@ dependencies = [
  "tauri-plugin-dialog",
  "tauri-plugin-updater",
  "tempfile",
+ "windows",
 ]
 
 [[package]]
