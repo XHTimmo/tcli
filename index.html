@@ -7,16 +7,36 @@
   </head>
   <body>
     <aside id="explorer">
-      <header id="cwd"></header>
-      <input id="file-filter" type="search" placeholder="筛选当前目录…" aria-label="筛选文件" />
-      <ul id="files"></ul>
+      <header class="explorer-toolbar">
+        <button id="cwd" disabled><bdi dir="ltr">文件</bdi></button>
+        <button id="dir-up" title="上一级目录" aria-label="上一级目录" disabled>
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 14V2m-5 5 5-5 5 5"/></svg>
+        </button>
+        <button id="dir-refresh" title="刷新目录" aria-label="刷新目录" disabled>
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M14 2v5h-5M14 7a6 6 0 1 0-.5 3.5"/></svg>
+        </button>
+        <button id="file-open" title="选择文件打开…" aria-label="选择文件打开" disabled>
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 12.5v-10H6l2 2h5v3m-11.5 6 2-6h11l-2 6z"/></svg>
+        </button>
+      </header>
+      <input id="file-filter" type="search" placeholder="筛选当前目录…" aria-label="筛选文件" aria-controls="files" autocomplete="off" disabled />
+      <div class="file-area">
+        <ul id="files"></ul>
+        <div id="files-empty" role="status" class="dim"></div>
+      </div>
       <div id="explorer-message" role="status"></div>
       <div class="explorer-help dim">点击打开 · 拖入文件复制 · 右键操作 · Alt+点击插入路径</div>
     </aside>
     <main>
-      <nav id="projects"></nav>
-      <nav id="tabs"></nav>
-      <div id="terms"></div>
+      <nav id="projects" aria-label="工程"></nav>
+      <nav id="tabs" aria-label="标签"></nav>
+      <div id="terms">
+        <div id="empty-workspace" hidden>
+          <h2></h2>
+          <p class="dim"></p>
+          <div class="empty-actions"></div>
+        </div>
+      </div>
     </main>
     <dialog id="ssh-dialog" class="save-dialog" aria-labelledby="ssh-title">
       <form method="dialog" autocomplete="off">

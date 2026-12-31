@@ -16,7 +16,33 @@ use std::sync::Mutex;
 
 use serde::Serialize;
 use sysinfo::{Pid, ProcessesToUpdate, System};
-use tauri::State;
+use tauri::{Manager, State};
+use tauri_plugin_updater::UpdaterExt;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateInfo {
+    rid: tauri::ResourceId,
+    version: String,
+    current_version: String,
+    raw_json: serde_json::Value,
+}
+
+#[tauri::command]
+async fn check_app_update(webview: tauri::Webview) -> Result<Option<UpdateInfo>, String> {
+    let builder = webview.updater_builder();
+    // The default Windows hook hides the window and clears resources before ShellExecuteW
+    // can report a policy denial. The updater itself exits after a successful launch.
+    #[cfg(windows)]
+    let builder = builder.on_before_exit(|| {});
+    let update = builder.build().map_err(err)?.check().await.map_err(err)?;
+    Ok(update.map(|update| UpdateInfo {
+        version: update.version.clone(),
+        current_version: update.current_version.clone(),
+        raw_json: update.raw_json.clone(),
+        rid: webview.resources_table().add(update),
+    }))
+}
 
 pub struct App {
     pub ptys: Mutex<HashMap<u32, pty::Pty>>,
@@ -34,17 +60,19 @@ struct Entry {
 }
 
 #[tauri::command]
-fn list_dir(path: String) -> Result<Vec<Entry>, String> {
-    let mut v: Vec<Entry> = std::fs::read_dir(path)
-        .map_err(err)?
-        .flatten()
-        .map(|e| Entry {
-            dir: e.file_type().map(|t| t.is_dir()).unwrap_or(false),
-            name: e.file_name().to_string_lossy().into_owned(),
-        })
-        .collect();
-    v.sort_by(|a, b| b.dir.cmp(&a.dir).then(a.name.to_lowercase().cmp(&b.name.to_lowercase())));
-    Ok(v)
+async fn list_dir(path: String) -> Result<Vec<Entry>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut entries: Vec<Entry> = std::fs::read_dir(path)
+            .map_err(err)?
+            .flatten()
+            .map(|e| Entry {
+                dir: e.file_type().map(|t| t.is_dir()).unwrap_or(false),
+                name: e.file_name().to_string_lossy().into_owned(),
+            })
+            .collect();
+        entries.sort_by_cached_key(|entry| (!entry.dir, entry.name.to_lowercase()));
+        Ok(entries)
+    }).await.map_err(err)?
 }
 
 #[derive(Serialize)]
@@ -125,6 +153,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn list_dir_groups_directories_and_sorts_names_ignoring_case() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        for name in ["Z.txt", "a.txt"] {
+            std::fs::write(dir.path().join(name), "").unwrap();
+        }
+        let entries = tauri::async_runtime::block_on(list_dir(dir.path().to_string_lossy().into_owned())).unwrap();
+        assert!(entries[0].dir);
+        assert_eq!(entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["src", "a.txt", "Z.txt"]);
+    }
+
+    #[test]
     fn snapshot_has_real_data() {
         let mut sys = System::new().unwrap();
         snapshot(&mut sys, "cpu", 5);
@@ -180,7 +220,7 @@ fn main() {
             ssh::ssh_hosts, askpass::ssh_answer, remote::remote_connect, remote::remote_close, remote::remote_list,
             remote::remote_read, remote::remote_pdf, remote::remote_save, remote::remote_upload,
             pty::pty_spawn, pty::pty_write, pty::pty_resize, pty::pty_close, list_dir, sys_snapshot, kill_process, home_dir,
-            wsl::wsl_home, open_web_url, pi::detect_pi, pi::install_pi,
+            wsl::wsl_home, check_app_update, open_web_url, pi::detect_pi, pi::install_pi,
             magpie::magpie_routes, files::read_file, files::read_pdf, files::save_file, files::copy_dropped_file, files::open_in_explorer
         ])
         .run(tauri::generate_context!())

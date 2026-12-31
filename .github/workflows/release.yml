@@ -19,6 +19,35 @@ jobs:
       - run: npm run test:terminal
       - run: npm run build:web
       - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+      - name: Configure Windows release signing
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          CERTIFICATE_PFX: ${{ secrets.WINDOWS_SIGNING_PFX_BASE64 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_SIGNING_PFX_PASSWORD }}
+        run: |
+          if (!$env:CERTIFICATE_PFX -and !$env:CERTIFICATE_PASSWORD) {
+            '{}' | Set-Content signing.conf.json
+            return
+          }
+          if (!$env:CERTIFICATE_PFX -or !$env:CERTIFICATE_PASSWORD) {
+            throw 'Configure WINDOWS_SIGNING_PFX_BASE64 and WINDOWS_SIGNING_PFX_PASSWORD for Windows releases.'
+          }
+          $pfx = Join-Path $env:RUNNER_TEMP 'tcli-signing.pfx'
+          try {
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:CERTIFICATE_PFX))
+            $password = ConvertTo-SecureString $env:CERTIFICATE_PASSWORD -AsPlainText -Force
+            $cert = Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $password | Where-Object HasPrivateKey
+            if (@($cert).Count -ne 1) { throw 'Expected one Windows signing certificate with a private key.' }
+            @{ bundle = @{ windows = @{
+              certificateThumbprint = $cert.Thumbprint
+              digestAlgorithm = 'sha256'
+              timestampUrl = 'http://timestamp.digicert.com'
+              tsp = $true
+            } } } | ConvertTo-Json -Depth 4 | Set-Content signing.conf.json
+          } finally {
+            Remove-Item $pfx -ErrorAction SilentlyContinue
+          }
       - uses: tauri-apps/tauri-action@v0
         if: startsWith(github.ref, 'refs/tags/v')
         env:
@@ -26,6 +55,7 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
+          args: --config "${{ github.workspace }}/signing.conf.json"
           tagName: ${{ github.ref_name }}
           releaseName: tcli ${{ github.ref_name }}
           releaseDraft: false

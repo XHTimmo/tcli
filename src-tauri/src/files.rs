@@ -155,8 +155,9 @@ pub async fn copy_dropped_file(source: PathBuf, directory: PathBuf) -> Result<()
 }
 
 #[tauri::command]
-pub fn read_file(path: String) -> Result<FileDocument, String> {
-    read_document(Path::new(&path))
+pub async fn read_file(path: String) -> Result<FileDocument, String> {
+    tauri::async_runtime::spawn_blocking(move || read_document(Path::new(&path)))
+        .await.map_err(crate::err)?
 }
 
 #[tauri::command]
@@ -205,8 +206,9 @@ fn save_document(path: &Path, content: &str, expected: &str) -> Result<String, S
 }
 
 #[tauri::command]
-pub fn save_file(path: String, content: String, revision: String) -> Result<String, String> {
-    save_document(Path::new(&path), &content, &revision)
+pub async fn save_file(path: String, content: String, revision: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || save_document(Path::new(&path), &content, &revision))
+        .await.map_err(crate::err)?
 }
 
 #[cfg(test)]
@@ -226,6 +228,21 @@ mod tests {
         fs::write(&path, "external").unwrap();
         assert!(save_document(&path, "overwrite", &saved).unwrap_err().contains("其他程序"));
         assert_eq!(fs::read_to_string(&path).unwrap(), "external");
+    }
+
+    #[test]
+    fn background_commands_reject_stale_revisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("working.txt");
+        fs::write(&path, "before").unwrap();
+        tauri::async_runtime::block_on(async {
+            let doc = read_file(path.to_string_lossy().into_owned()).await.unwrap();
+            let revision = save_file(doc.path.clone(), "after".into(), doc.revision.clone()).await.unwrap();
+            assert!(save_file(doc.path.clone(), "stale".into(), doc.revision).await.is_err());
+            let saved = read_file(doc.path).await.unwrap();
+            assert_eq!(saved.content, "after");
+            assert_eq!(saved.revision, revision);
+        });
     }
 
     #[test]

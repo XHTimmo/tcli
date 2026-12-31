@@ -1,12 +1,16 @@
+import { splitter } from "./splitter";
+import { base as fileName, displayPath } from "./paths";
 import { shortcutLabel } from "./settings";
 import { invoke } from "@tauri-apps/api/core";
 import { ask } from "@tauri-apps/plugin-dialog";
 import { basicSetup } from "codemirror";
-import { Compartment, EditorState } from "@codemirror/state";
+import { Compartment, EditorState, type Text } from "@codemirror/state";
 import { EditorView, keymap } from "@codemirror/view";
 import { indentWithTab } from "@codemirror/commands";
 import { languages } from "@codemirror/language-data";
 import { oneDark } from "@codemirror/theme-one-dark";
+
+export { fileName };
 
 export interface FileDocument {
   path: string; kind: "text" | "image" | "pdf"; content: string; revision: string; format: string;
@@ -17,7 +21,6 @@ const element = <K extends keyof HTMLElementTagNameMap>(tag: K, cls: string, tex
   el.textContent = text;
   return el;
 };
-export const fileName = (path: string) => path.replace(/\\/g, "/").split("/").pop() || path;
 
 export class FileEditor {
   readonly el = element("div", "pane file-pane hidden");
@@ -25,7 +28,8 @@ export class FileEditor {
   private doc: FileDocument;
   private view?: EditorView;
   private pdf?: import("./pdf-reader").PdfReader;
-  private savedContent: string;
+  private savedDoc?: Text;
+  private saveTarget?: Text;
   private language = new Compartment();
   private editable = new Compartment();
   private saveButton = element("button", "", "保存");
@@ -49,10 +53,9 @@ export class FileEditor {
     this.doc = doc;
     this.el.tabIndex = -1;
     this.path = doc.path;
-    this.savedContent = doc.content;
     const toolbar = element("div", "editor-toolbar");
-    const path = element("span", "editor-path", doc.path.replace(/^\\\\\?\\/, ""));
-    path.title = doc.path;
+    const path = element("span", "editor-path", displayPath(doc.path));
+    path.title = displayPath(doc.path);
     this.saveButton.title = "保存";
     this.saveButton.onclick = () => void this.save();
     this.reloadButton.onclick = () => void this.reload();
@@ -84,7 +87,7 @@ export class FileEditor {
     window.addEventListener("shortcuts-changed", this.updateShortcutHint);
   }
 
-  get dirty() { return !!this.view && this.view.state.doc.toString() !== this.savedContent; }
+  get dirty() { return !!this.view && !this.savedDoc?.eq(this.view.state.doc); }
   get busy() { return !!this.saving || this.loading; }
 
   private notify(message = "", error = false) {
@@ -96,16 +99,22 @@ export class FileEditor {
   private update() {
     this.saveButton.hidden = this.doc.kind !== "text";
     this.updateShortcutHint();
-    this.saveButton.disabled = !this.dirty || this.busy;
-    this.saveButton.textContent = this.saving ? "保存中…" : "保存";
+    const dirty = this.dirty;
+    this.saveButton.disabled = this.loading || !this.view || (this.saveTarget?.eq(this.view.state.doc) ?? !dirty);
+    this.saveButton.textContent = this.saving ? (this.saveButton.disabled ? "保存中…" : "保存新修改") : "保存";
     this.reloadButton.disabled = this.busy;
-    this.status.textContent = `${this.doc.format}${this.dirty ? " · 未保存" : ""}`;
+    this.reloadButton.textContent = this.loading ? "读取中…" : "重新读取";
+    this.status.textContent = `${this.doc.format}${dirty ? " · 未保存" : ""}`;
+    this.updatePosition();
+    this.changed();
+  }
+
+  private updatePosition() {
     if (this.view) {
       const pos = this.view.state.selection.main.head;
       const line = this.view.state.doc.lineAt(pos);
       this.position.textContent = `行 ${line.number}，列 ${pos - line.from + 1}`;
     }
-    this.changed();
   }
 
   private applyMode() {
@@ -172,14 +181,15 @@ export class FileEditor {
                   clearTimeout(this.previewTimer);
                   this.previewTimer = window.setTimeout(() => void this.renderPreview(), 160);
                 }
-              }
-              if (update.docChanged || update.selectionSet) this.update();
+                this.update();
+              } else if (update.selectionSet) this.updatePosition();
             }),
           ],
         }),
       });
       if (!this.modes.hidden) {
-        this.body.append(this.preview);
+        const divider = splitter({ key: "markdown", label: "Markdown 编辑区宽度", min: 15, max: 85 });
+        this.body.append(divider, this.preview);
         this.applyMode();
       }
       const view = this.view;
@@ -189,6 +199,7 @@ export class FileEditor {
         if (!this.disposed && this.view === view) view.dispatch({ effects: this.language.reconfigure(support) });
       }).catch(() => { /* Plain text editing remains available if a language cannot load. */ });
     }
+    this.savedDoc = this.view?.state.doc;
     this.update();
   }
 
@@ -199,25 +210,32 @@ export class FileEditor {
   }
 
   async save(): Promise<boolean> {
-    if (this.saving) return this.saving;
-    if (this.loading) return false;
-    if (!this.view || !this.dirty) return true;
-    const content = this.view.state.doc.toString();
-    this.saving = (async () => {
-      try {
-        const revision = await invoke<string>(this.remote ? "remote_save" : "save_file", { remote: this.remote, path: this.path, content, revision: this.doc.revision });
-        this.doc.revision = revision;
-        this.savedContent = content;
-        this.notify("已保存");
-        return true;
-      } catch (error) {
-        this.notify(`保存失败：${error}`, true);
-        return false;
-      }
-    })();
+    if (this.loading || this.disposed) return false;
+    if (!this.view || (!this.saving && !this.dirty)) return true;
+    // CodeMirror documents are immutable. Only save snapshots explicitly requested by the user.
+    this.saveTarget = this.view.state.doc;
+    if (this.saving) { this.update(); return this.saving; }
+    this.saving = this.writeChanges();
     this.update();
     try { return await this.saving; }
-    finally { this.saving = null; this.update(); }
+    finally { this.saving = null; this.saveTarget = undefined; this.update(); }
+  }
+
+  private async writeChanges() {
+    try {
+      while (this.saveTarget && !this.savedDoc?.eq(this.saveTarget)) {
+        const target = this.saveTarget;
+        this.doc.revision = await invoke<string>(this.remote ? "remote_save" : "save_file", {
+          remote: this.remote, path: this.path, content: target.toString(), revision: this.doc.revision,
+        });
+        this.savedDoc = target;
+      }
+      this.notify(this.dirty ? "上次修改已保存，之后的更改尚未保存。" : "已保存");
+      return !this.dirty;
+    } catch (error) {
+      this.notify(`保存失败：${error}`, true);
+      return false;
+    }
   }
 
   private async reload() {
@@ -231,7 +249,6 @@ export class FileEditor {
       const doc = await invoke<FileDocument>(this.remote ? "remote_read" : "read_file", { remote: this.remote, path: this.path });
       if (this.disposed) return;
       this.doc = doc;
-      this.savedContent = doc.content;
       this.mount();
       this.notify("已重新读取");
     } catch (error) { this.notify(`读取失败：${error}`, true); }

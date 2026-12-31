@@ -2,7 +2,10 @@ import { attachTerminalInput } from "./terminal-input";
 import { wslHome, wslLocation } from "./wsl";
 import { ensurePi } from "./pi";
 import { FileTree } from "./file-tree";
+import { connectFilter, filterList, renderList, type Entry } from "./file-list";
+import { base, displayPath, join, parent } from "./paths";
 import { explorerMode, matchesShortcut, openSettings, shortcutLabel } from "./settings";
+import { initSplitters } from "./splitter";
 import { initDashboard } from "./dashboard";
 import type { FileEditor, FileDocument } from "./editor";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -22,7 +25,7 @@ interface SshOptions { destination: string; port?: number; identity?: string }
 interface TerminalTab {
   id: number; kind: "pi" | "shell" | "ssh"; project: Project;
   term: Terminal; fit: FitAddon; el: HTMLElement; tabEl: HTMLElement; disposeInput: () => void;
-  name?: string; ready: Promise<void>; dir: string; sessionId?: string; history?: string;
+  name?: string; ready: Promise<void>; dir: string; sessionId?: string; history?: string; ended?: boolean;
 }
 interface FileTab {
   id: number; kind: "file"; project: Project;
@@ -36,6 +39,9 @@ interface Project {
   ssh?: SshOptions;
   pending?: SavedProject;
   restoring?: boolean;
+  closing?: boolean;
+  startPi?: boolean;
+  filter?: string;
   path: string; tabs: Tab[]; active: Tab | null;
   dir: string; // directory the explorer last showed for this project
   chip: HTMLElement;
@@ -44,7 +50,8 @@ const projects: Project[] = [];
 let cur: Project | null = null;
 let nextId = 1;
 let cwd = ""; // directory the explorer is showing; new tabs start here
-const base = (p: string) => p.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || p;
+// A slower open must not override a more recent user selection.
+let focusRequest = 0;
 const STORE = "tcli.projects";
 
 function save() {
@@ -100,15 +107,22 @@ function notifyResult(tab: TerminalTab, failed: boolean) {
   }).catch(error => explorerMessage(`无法显示对话提醒：${error}`, true));
 }
 
-async function openTab(p: Project, kind: TerminalTab["kind"], dir: string, saved?: Extract<SavedTab, { dir: string }>, ssh?: SshOptions) {
+interface TerminalOptions {
+  saved?: Extract<SavedTab, { dir: string }>;
+  ssh?: SshOptions;
+  restoring?: boolean;
+}
+async function openTab(p: Project, kind: TerminalTab["kind"], dir: string, { saved, ssh, restoring }: TerminalOptions = {}) {
+  const request = !restoring && p === cur ? ++focusRequest : undefined;
   const wsl = kind === "ssh" ? null : wslLocation(dir);
   let piPath: string | null = null;
   try {
     if (kind === "pi" && !wsl) {
       piPath = await ensurePi();
-      if (!piPath || !projects.includes(p)) return;
+      if (!piPath) return;
     }
   } catch (error) { explorerMessage(`无法配置 pi：${error}`, true); return; }
+  if (!projects.includes(p) || p.closing) return;
   const id = nextId++;
   const el = document.createElement("div");
   el.className = "pane hidden";
@@ -157,7 +171,7 @@ async function openTab(p: Project, kind: TerminalTab["kind"], dir: string, saved
   const tab: TerminalTab = { id, kind, project: p, dir, name: saved?.name, sessionId, history: saved?.history, term, fit, el, tabEl, disposeInput, ready: Promise.resolve() };
   const updateTitle = () => {
     const name = tab.name || defaultName;
-    t.textContent = (ssh ? "SSH " : kind === "pi" ? "π " : "› ") + name;
+    t.textContent = (ssh ? "SSH " : kind === "pi" ? "π " : "› ") + name + (tab.ended ? " · 已退出" : "");
     t.title = `${name}\n${ssh ? defaultName : dir}\n右键重命名`;
   };
   updateTitle();
@@ -181,24 +195,26 @@ async function openTab(p: Project, kind: TerminalTab["kind"], dir: string, saved
   if (tab.history) term.write(tab.history + "\r\n── 上次终端输出结束 ──\r\n");
   tabEl.onclick = () => selectTab(tab);
   x.onclick = (ev) => { ev.stopPropagation(); void closeTab(tab); };
-  p.tabs.push(tab);
-  if (cur === p) selectTab(tab);
+  addTab(tab, request);
 
   const onData = new Channel<ArrayBuffer>();
-  let ended = false;
   onData.onmessage = buf => {
+    if (tab.ended || !el.isConnected) return;
     if (buf.byteLength) term.write(new Uint8Array(buf));
     else {
-      ended = true;
-      if (ssh) term.writeln("\r\n── SSH 已结束，点击 + SSH 可重新连接 ──");
+      tab.ended = true;
+      term.options.disableStdin = true;
+      const label = ssh ? "SSH" : kind === "pi" ? "pi" : "Shell";
+      term.writeln(`\r\n── ${label} 已退出，可从标签栏新建终端 ──`);
+      updateTitle();
       setTerminalRunning(tab, false);
     }
   };
   let writes = Promise.resolve();
   const send = (data: string | number[]) => {
-    if (ssh && ended) return;
+    if (tab.ended) return;
     // Serialize IPC writes so paste, keystrokes and terminal replies retain their order.
-    writes = writes.then(() => tab.ready).then(() => invoke<void>("pty_write", { id, data }))
+    writes = writes.then(() => tab.ready).then(() => tab.ended ? undefined : invoke<void>("pty_write", { id, data }))
       .catch(error => explorerMessage(`终端输入失败：${error}`, true));
   };
   if (kind === "pi") {
@@ -216,7 +232,7 @@ async function openTab(p: Project, kind: TerminalTab["kind"], dir: string, saved
             working = false;
           }
         }
-        setTerminalRunning(tab, working && !ended);
+        setTerminalRunning(tab, working && !tab.ended);
       }
       return true;
     });
@@ -224,22 +240,26 @@ async function openTab(p: Project, kind: TerminalTab["kind"], dir: string, saved
   term.onData(send);
   term.onBinary(data => send(Array.from(data, c => c.charCodeAt(0) & 255)));
   term.onResize(({ cols, rows }) => {
-    if (ssh && ended) return;
-    void tab.ready.then(() => invoke("pty_resize", { id, cols, rows }))
+    if (tab.ended) return;
+    void tab.ready.then(() => tab.ended ? undefined : invoke("pty_resize", { id, cols, rows }))
       .catch(error => explorerMessage(`终端尺寸更新失败：${error}`, true));
   });
   tab.ready = invoke<void>("pty_spawn", { id, kind, cols: term.cols, rows: term.rows, cwd: ssh && !p.remote ? null : dir, piPath, wsl, ssh, sessionId: wsl && sessionId ? wslLocation(sessionId)?.path ?? sessionId : sessionId, onData });
   try {
     await tab.ready;
-    if (kind !== "pi" && !ended) setTerminalRunning(tab, true);
+    if (kind !== "pi" && !tab.ended) setTerminalRunning(tab, true);
   } catch (error) {
     disposeInput();
     term.dispose();
     el.remove();
     p.tabs = p.tabs.filter(t => t !== tab);
     updateProjectRunning(p);
-    if (p.active === tab) p.active = p.tabs.at(-1) ?? null;
-    showActive();
+    if (p.active === tab) {
+      p.active = p.tabs.at(-1) ?? null;
+      if (p === cur) showActive();
+    } else if (cur === p) renderTabs();
+    save();
+    if (p !== cur) return;
     explorerMessage(ssh ? `无法启动 SSH：${error}。请检查系统 OpenSSH 客户端和连接参数。` : `无法启动 ${kind}：${error}。可在设置中检查 pi 路径。`, true);
     return;
   }
@@ -247,7 +267,7 @@ async function openTab(p: Project, kind: TerminalTab["kind"], dir: string, saved
 }
 
 /** Show only the current project's active tab; every other pane stays hidden. */
-function showActive() {
+function showActive(focus = true) {
   save();
   const shown = cur?.active ?? null;
   for (const p of projects) {
@@ -257,11 +277,27 @@ function showActive() {
     }
   }
   renderTabs();
+  if (!focus) return;
   if (shown?.kind === "file") shown.editor.focus();
   else if (shown) { shown.fit.fit(); shown.term.focus(); }
 }
 
+function addTab(tab: Tab, request?: number) {
+  const p = tab.project;
+  p.tabs.push(tab);
+  if (p === cur && request === focusRequest) selectTab(tab);
+  else {
+    if (!p.pending && !p.active) {
+      p.active = tab;
+      if (p === cur) { showActive(false); return; }
+    }
+    if (p === cur) renderTabs();
+    if (!p.pending) save();
+  }
+}
+
 function selectTab(tab: Tab) {
+  ++focusRequest;
   tab.project.active = tab;
   if (cur !== tab.project) { void switchProject(tab.project); return; }
   showActive();
@@ -278,6 +314,7 @@ async function disposeTab(tab: Tab) {
   else {
     await tab.ready.catch(() => {});
     await invoke("pty_close", { id: tab.id });
+    tab.ended = true;
     tab.disposeInput();
     tab.term.dispose();
     tab.el.remove();
@@ -295,35 +332,49 @@ async function closeTab(tab: Tab) {
     if (i < 0) return; // A failed spawn may already have removed this tab.
     p.tabs.splice(i, 1);
     updateProjectRunning(p);
-    if (p.active === tab) p.active = p.tabs[Math.min(i, p.tabs.length - 1)] ?? null;
-    showActive();
-  } finally { closing = false; }
+    if (p.active === tab) {
+      p.active = p.tabs[Math.min(i, p.tabs.length - 1)] ?? null;
+      if (cur === p) { showActive(); return; }
+    } else if (cur === p) renderTabs();
+    save();
+  } catch (error) { explorerMessage(`无法关闭标签：${error}`, true); }
+  finally { closing = false; }
 }
 
-let fileRequest = 0;
-async function openFile(path: string, project = cur) {
-  const request = ++fileRequest;
-  if (!project) return;
-  explorerMessage("正在读取文件…");
+async function openFile(path: string, project = cur, restoring = false) {
+  if (!project || project.closing) return;
+  const request = !restoring && project === cur ? ++focusRequest : undefined;
+  const findOpen = (path: string) => project.tabs.find(tab => tab.kind === "file" && displayPath(tab.editor.path) === displayPath(path));
+  const opened = findOpen(path);
+  if (opened) {
+    if (cur === project && request === focusRequest) selectTab(opened);
+    return opened;
+  }
+  const clear = cur === project && !restoring ? explorerProgress(`正在读取 ${base(path)}…`) : undefined;
   try {
     const [doc, { FileEditor }] = await Promise.all([
       invoke<FileDocument>(project.remote ? "remote_read" : "read_file", { remote: project.remote, path }), import("./editor"),
     ]);
-    if (!projects.includes(project)) return;
-    const existing = project.tabs.find(tab => tab.kind === "file" && tab.editor.path === doc.path);
-    if (existing) { if (cur === project && request === fileRequest) selectTab(existing); explorerMessage(""); return; }
+    if (!projects.includes(project) || project.closing) return;
+    const existing = findOpen(doc.path);
+    if (existing) {
+      if (cur === project && request === focusRequest) selectTab(existing);
+      return existing;
+    }
     const tabEl = document.createElement("div");
     tabEl.className = "tab file-tab";
     const title = document.createElement("span");
     title.className = "t";
-    title.title = doc.path;
+    title.title = displayPath(doc.path);
     const x = document.createElement("span");
     x.className = "x";
     x.textContent = "×";
     let editor: FileEditor | undefined;
     const updateTitle = () => {
-      title.textContent = `${editor?.dirty ? "● " : ""}${base(doc.path)}`;
-      tabEl.classList.toggle("dirty", editor?.dirty ?? false);
+      const dirty = editor?.dirty ?? false;
+      if (title.textContent && tabEl.classList.contains("dirty") === dirty) return;
+      title.textContent = `${dirty ? "● " : ""}${base(doc.path)}`;
+      tabEl.classList.toggle("dirty", dirty);
     };
     editor = new FileEditor(doc, updateTitle, project.remote);
     updateTitle();
@@ -332,53 +383,64 @@ async function openFile(path: string, project = cur) {
     tabEl.onclick = () => selectTab(tab);
     x.onclick = event => { event.stopPropagation(); void closeTab(tab); };
     $("terms").append(editor.el);
-    project.tabs.push(tab);
-    if (cur === project && request === fileRequest) selectTab(tab);
-    save();
-    explorerMessage("");
+    addTab(tab, request);
     return tab;
-  } catch (error) { explorerMessage(`无法打开文件：${error}`, true); }
+  } catch (error) {
+    if (project === cur && (restoring || request === focusRequest)) explorerMessage(`无法打开 ${base(path)}：${error}`, true);
+  } finally { clear?.(); }
 }
 
 async function switchProject(p: Project) {
+  if (p.closing) return;
+  ++focusRequest;
   if (cur !== p) {
+    explorerMessage("");
     $("files").replaceChildren();
-    $("cwd").textContent = p.dir;
+    delete $("files").dataset.dropDirectory;
     document.querySelector<HTMLElement>(".explorer-help")!.textContent = p.remote
       ? "SSH · 点击编辑 · 拖入文件上传 · Alt+点击插入路径"
       : "点击打开 · 拖入文件复制 · 右键操作 · Alt+点击插入路径";
   }
   cur = p;
   cwd = p.dir;
-  save();
   renderProjects();
   showActive();
-  void loadDir(p.dir);
+  fileFilter.value = p.filter ?? "";
+  void loadDir(p.dir, true);
   if (p.restoring) return;
   if (p.pending) {
     p.restoring = true;
     const snapshot = p.pending;
-    let active: Tab | undefined;
     try {
       for (const [i, item] of snapshot.tabs.entries()) {
-        if (!projects.includes(p)) break;
-        const tab = item.kind === "file" ? await openFile(item.path, p) : await openTab(p, item.kind, item.dir, item);
-        if (i === snapshot.active) active = tab;
+        if (!projects.includes(p) || p.closing) break;
+        const tab = item.kind === "file" ? await openFile(item.path, p, true)
+          : await openTab(p, item.kind, item.dir, { saved: item, restoring: true });
+        if (i === snapshot.active && !p.active && tab && p.tabs.includes(tab)) {
+          p.active = tab;
+          if (cur === p) showActive();
+        }
       }
-      p.active = active ?? p.tabs.at(-1) ?? null;
     } finally {
       delete p.pending;
       delete p.restoring;
-      showActive();
+      if (!p.closing && !p.active) {
+        p.active = p.tabs.at(-1) ?? null;
+        if (cur === p) showActive();
+      }
+      save();
     }
-  } else if (!p.remote && !p.tabs.length) await openTab(p, "pi", p.path);
+  } else if (p.startPi) {
+    p.startPi = false;
+    await openTab(p, "pi", p.path);
+  }
 }
 
 async function openProject(path: string) {
   const existing = projects.find((p) => !p.remote && p.path === path);
   if (existing) { await switchProject(existing); return; }
   const chip = document.createElement("div");
-  const p: Project = { path, tabs: [], active: null, dir: path, chip };
+  const p: Project = { path, tabs: [], active: null, dir: path, startPi: true, chip };
   projects.push(p);
   await switchProject(p);
 }
@@ -387,9 +449,10 @@ async function closeProject(p: Project) {
   if (closing) return;
   closing = true;
   try {
-    const terminals = p.tabs.filter(tab => tab.kind !== "file").length;
+    const terminals = p.tabs.filter(tab => tab.kind !== "file" && !tab.ended).length;
     if (terminals && !(await ask(`关闭工程 ${base(p.path)}？其中 ${terminals} 个终端会被结束。`, { title: "tcli", kind: "warning" }))) return;
     if (!(await confirmClose(fileEditors(p.tabs)))) return;
+    p.closing = true;
     for (const t of [...p.tabs]) await disposeTab(t);
     if (p.remote) await invoke("remote_close", { remote: p.remote });
     p.tabs = [];
@@ -399,9 +462,17 @@ async function closeProject(p: Project) {
       cur = null;
       const next = projects[Math.min(i, projects.length - 1)];
       if (next) await switchProject(next);
-      else { tree?.dispose(); tree = null; ++directoryRequest; cwd = ""; $("cwd").textContent = ""; $("files").replaceChildren(); renderProjects(); renderTabs(); save(); }
+      else {
+        tree?.dispose(); tree = null; ++directoryRequest; cwd = "";
+        $("files").replaceChildren();
+        $("files").removeAttribute("aria-busy");
+        fileFilter.value = "";
+        explorerMessage("");
+        updateExplorerControls();
+        renderProjects(); showActive();
+      }
     } else { renderProjects(); save(); }
-  } finally { closing = false; }
+  } finally { p.closing = false; closing = false; }
 }
 
 async function pickProject(inWsl = false) {
@@ -477,8 +548,43 @@ bar.addEventListener("pointerdown", event => {
 enableTabSorting($("projects"), () => projects, p => p.chip, renderProjects);
 enableTabSorting($("tabs"), () => cur?.tabs ?? [], tab => tab.tabEl, renderTabs);
 
+function renderBar(id: "projects" | "tabs", tabs: HTMLElement[], ...actions: HTMLElement[]) {
+  const bar = $(id);
+  bar.replaceChildren(...tabs, ...actions);
+  const active = tabs.find(tab => tab.classList.contains("on"));
+  for (const tab of tabs) {
+    tab.tabIndex = tab === (active ?? tabs[0]) ? 0 : -1;
+    tab.setAttribute("role", "button");
+    tab.setAttribute("aria-pressed", String(tab === active));
+    const close = tab.querySelector<HTMLElement>(".x")!;
+    close.title = id === "projects" ? "关闭工程" : "关闭标签";
+    close.setAttribute("aria-hidden", "true");
+  }
+  active?.scrollIntoView({ inline: "nearest", block: "nearest" });
+}
+for (const bar of [$("projects"), $("tabs")]) {
+  bar.onwheel = event => {
+    if (event.ctrlKey || event.shiftKey || event.deltaX || bar.scrollWidth <= bar.clientWidth) return;
+    event.preventDefault();
+    bar.scrollLeft += event.deltaY * (event.deltaMode === WheelEvent.DOM_DELTA_LINE ? 24 : 1);
+  };
+  bar.onkeydown = event => {
+    const tab = event.target as HTMLElement;
+    if (!tab.classList.contains("tab") || event.altKey || event.ctrlKey || event.metaKey) return;
+    const tabs = [...bar.querySelectorAll<HTMLElement>(".tab")];
+    const index = tabs.indexOf(tab);
+    if (event.key === "Enter" || event.key === " ") tab.click();
+    else if (event.key === "ArrowRight") tabs[(index + 1) % tabs.length].focus();
+    else if (event.key === "ArrowLeft") tabs.at(index - 1)?.focus();
+    else if (event.key === "Home") tabs[0].focus();
+    else if (event.key === "End") tabs.at(-1)?.focus();
+    else return;
+    event.preventDefault();
+  };
+}
+
 function renderProjects() {
-  const add = document.createElement("span");
+  const add = document.createElement("button");
   add.className = "add";
   add.textContent = "+ 打开工程";
   add.title = `选择一个文件夹作为工程${shortcutLabel("openProject") ? ` (${shortcutLabel("openProject")})` : ""}`;
@@ -501,19 +607,19 @@ function renderProjects() {
     c.replaceChildren(indicator, t, x);
     c.onclick = () => void switchProject(p);
   }
-  const nav = $("projects");
   const remote = document.createElement("button");
   remote.className = "add";
   remote.textContent = "+ SSH 工程";
   remote.onclick = () => connectSsh();
-  nav.replaceChildren(...projects.map((p) => p.chip), add, remote);
+  const actions = [add, remote];
   if (navigator.userAgent.includes("Windows")) {
     const wsl = document.createElement("button");
     wsl.className = "add";
     wsl.textContent = "+ WSL 工程";
     wsl.onclick = () => void pickProject(true);
-    nav.append(wsl);
+    actions.push(wsl);
   }
+  renderBar("projects", projects.map(p => p.chip), ...actions);
 }
 
 const sshDialog = $<HTMLDialogElement>("ssh-dialog");
@@ -620,17 +726,51 @@ function connectSsh(p?: Project) {
     const options = { destination: destination.value.trim(), port: port || undefined, identity: identity.value || undefined };
     recentHosts = [options, ...recentHosts.filter(h => h.destination !== options.destination || h.port !== options.port || h.identity !== options.identity)].slice(0, 12);
     if (!p) void openRemote(options, sshRoot.value.trim());
-    else if (projects.includes(p)) void openTab(p, "ssh", p.path, undefined, options);
+    else if (projects.includes(p)) void openTab(p, "ssh", p.path, { ssh: options });
   };
   sshDialog.showModal();
   destination.select();
 }
 
+function renderEmptyWorkspace() {
+  const pane = $("empty-workspace");
+  const p = cur;
+  pane.hidden = !!p?.active;
+  if (pane.hidden) return;
+  const actions = pane.querySelector<HTMLElement>(".empty-actions")!;
+  actions.replaceChildren();
+  const action = (label: string, run: () => void) => {
+    const button = document.createElement("button");
+    button.textContent = label;
+    button.onclick = run;
+    actions.append(button);
+  };
+  pane.querySelector("h2")!.textContent = p ? base(p.path) : "尚未打开工程";
+  const hint = pane.querySelector("p")!;
+  if (!p) {
+    hint.textContent = "选择本地文件夹，或连接远端主机。";
+    action("打开工程", () => void pickProject());
+    action("连接 SSH", () => connectSsh());
+  } else if (p.pending?.tabs.length) {
+    hint.textContent = `正在恢复标签… ${p.tabs.length} / ${p.pending.tabs.length}`;
+  } else if (p.ssh) {
+    const options = p.ssh;
+    hint.textContent = `已连接 ${options.destination}，可从左侧打开远端文件。`;
+    action("新建 SSH 终端", () => void openTab(p, "ssh", p.dir, { ssh: options }));
+  } else {
+    hint.textContent = "从左侧打开文件，或在当前目录新建终端。";
+    action("打开文件", () => void pickFile());
+    action("新建 pi", () => void openTab(p, "pi", cwd || p.path));
+    action("新建 Shell", () => void openTab(p, "shell", cwd || p.path));
+  }
+}
+
 function renderTabs() {
+  renderEmptyWorkspace();
   if (!cur) { $("tabs").replaceChildren(); return; }
   const p = cur;
   const add = (label: string, title: string, kind: "pi" | "shell") => {
-    const b = document.createElement("span");
+    const b = document.createElement("button");
     b.className = "add";
     b.textContent = label;
     b.title = title;
@@ -645,12 +785,12 @@ function renderTabs() {
   if (p.ssh) {
     const options = p.ssh;
     ssh.textContent = "+ SSH 终端";
-    ssh.onclick = () => void openTab(p, "ssh", p.dir, undefined, options);
+    ssh.onclick = () => void openTab(p, "ssh", p.dir, { ssh: options });
     const reconnect = document.createElement("button");
     reconnect.className = "add";
     reconnect.textContent = "重连文件服务";
     reconnect.onclick = () => void openRemote(options, p.path, p);
-    $("tabs").replaceChildren(...p.tabs.map(t => t.tabEl), ssh, reconnect);
+    renderBar("tabs", p.tabs.map(t => t.tabEl), ssh, reconnect);
     return;
   }
   const resume = document.createElement("button");
@@ -658,7 +798,7 @@ function renderTabs() {
   resume.textContent = "恢复 pi";
   resume.title = "选择已有的 pi 会话文件";
   resume.onclick = async () => {
-    const dir = p.dir;
+    const dir = cwd || p.path;
     try {
       const wsl = wslLocation(dir);
       const home = wsl ? await wslHome(wsl.distribution) : await homeDir();
@@ -667,22 +807,22 @@ function renderTabs() {
         explorerMessage(`请选择 ${wsl.distribution} 中的 pi 会话文件`, true);
         return;
       }
-      if (typeof file === "string" && projects.includes(p)) await openTab(p, "pi", dir, { kind: "pi", dir, sessionId: file });
+      if (typeof file === "string" && projects.includes(p)) await openTab(p, "pi", dir, { saved: { kind: "pi", dir, sessionId: file } });
     } catch (error) { explorerMessage(`无法恢复 pi 会话：${error}`, true); }
   };
-  $("tabs").replaceChildren(
-    ...p.tabs.map((t) => t.tabEl),
+  renderBar("tabs", p.tabs.map(t => t.tabEl),
     add("+ pi", "在资源管理器当前目录新开 pi", "pi"),
     add("+ shell", "在资源管理器当前目录新开 Shell", "shell"), ssh, resume,
   );
 }
 
 // Only the visible tab needs refitting.
+initSplitters();
 new ResizeObserver(() => {
   const tab = cur?.active;
   if (tab && tab.kind !== "file") tab.fit.fit();
 }).observe($("terms"));
-$("cwd").onclick = () => { if (cur) void loadDir(cur.path); };
+$("cwd").onclick = () => { if (cur) void loadDir(cur.path, !!tree); };
 $("settings").onclick = openSettings;
 function updateShortcutHints() {
   $("kill-shortcut").textContent = shortcutLabel("killProcess") || "未设置快捷键";
@@ -697,7 +837,7 @@ window.addEventListener("keydown", (ev) => {
   if (matchesShortcut(ev, "settings")) run = openSettings;
   else if (matchesShortcut(ev, "openProject")) run = () => { void pickProject(); };
   else if (matchesShortcut(ev, "newPi") && p && !p.remote) run = () => { void openTab(p, "pi", cwd || p.path); };
-  else if (matchesShortcut(ev, "newShell") && p) run = () => { void openTab(p, p.ssh ? "ssh" : "shell", cwd || p.path, undefined, p.ssh); };
+  else if (matchesShortcut(ev, "newShell") && p) run = () => { void openTab(p, p.ssh ? "ssh" : "shell", cwd || p.path, { ssh: p.ssh }); };
   else if (matchesShortcut(ev, "closeTab") && p) {
     const tab = p.active;
     run = () => {
@@ -722,7 +862,7 @@ async function start() {
   for (const path of saved.workspaces?.map(p => p.path) ?? saved.paths ?? []) {
     try { await invoke("list_dir", { path }); } catch { continue; }
     const pending = saved.workspaces?.find(p => p.path === path);
-    projects.push({ path, tabs: [], active: null, dir: pending?.dir || path, pending, chip: document.createElement("div") });
+    projects.push({ path, tabs: [], active: null, dir: pending?.dir || path, pending, startPi: !pending, chip: document.createElement("div") });
   }
   if (!projects.length) {
     await openProject(await invoke<string>("home_dir"));
@@ -732,17 +872,14 @@ async function start() {
 }
 
 // ---- explorer ----
-interface Entry { name: string; dir: boolean }
-const sep = (p: string) => (p.includes("\\") ? "\\" : "/");
-const join = (a: string, b: string) => a.replace(/[\\/]$/, "") + sep(a) + b;
-const parent = (p: string) => {
-  const location = wslLocation(p);
-  if (location?.path === "/") return p;
-  const t = p.replace(/[\\/]+$/, "");
-  const i = Math.max(t.lastIndexOf("\\"), t.lastIndexOf("/"));
-  return i <= 2 && /^[A-Za-z]:/.test(t) ? t.slice(0, i + 1) : t.slice(0, i) || t;
-};
-
+const fileFilter = $<HTMLInputElement>("file-filter");
+const dirUp = $<HTMLButtonElement>("dir-up");
+const dirRefresh = $<HTMLButtonElement>("dir-refresh");
+const fileOpen = $<HTMLButtonElement>("file-open");
+dirUp.onclick = () => void loadDir(parent(cwd));
+dirRefresh.onclick = () => void loadDir(cwd, true);
+fileOpen.onclick = () => void pickFile();
+let messageId = 0;
 let directoryRequest = 0;
 let tree: FileTree | null = null;
 const expandedDirectories = new WeakMap<Project, Set<string>>();
@@ -750,84 +887,92 @@ window.addEventListener("explorer-mode-changed", () => {
   if (cur) void loadDir(cur.dir);
 });
 function explorerMessage(message: string, error = false) {
+  ++messageId;
   $("explorer-message").textContent = message;
   $("explorer-message").classList.toggle("error", error);
 }
-async function loadDir(path: string, preserveFilter = false) {
+function explorerProgress(message: string) {
+  explorerMessage(message);
+  const id = messageId;
+  return () => { if (id === messageId) explorerMessage(""); };
+}
+function updateExplorerControls() {
+  const location = $<HTMLButtonElement>("cwd");
+  location.disabled = fileFilter.disabled = dirRefresh.disabled = fileOpen.disabled = !cur;
+  location.firstElementChild!.textContent = cwd ? displayPath(cwd) : "文件";
+  location.title = cwd ? `${displayPath(cwd)}\n${tree ? "点击刷新工程文件树" : "点击返回工程目录"}` : "";
+  dirUp.hidden = !!tree;
+  dirUp.disabled = !cur || parent(cwd) === cwd;
+  fileOpen.hidden = !!cur?.remote;
+  fileFilter.placeholder = tree ? "筛选已加载的文件…" : "筛选当前目录…";
+  const files = $("files");
+  $("files-empty").textContent = !cur ? "请先打开工程" : files.hasAttribute("aria-busy") ? "正在读取目录…" :
+    files.dataset.loadError ? "读取失败，请刷新重试" : fileFilter.value.trim() ? "没有匹配的文件或目录" : "当前目录为空";
+}
+function applyFilter() {
+  if (cur) cur.filter = fileFilter.value;
+  if (tree) tree.setFilter(fileFilter.value);
+  else filterList($("files"), fileFilter.value.trim().toLowerCase());
+  updateExplorerControls();
+}
+connectFilter(fileFilter, $("files"), applyFilter);
+async function loadDir(path: string, preserveFilter = false): Promise<boolean> {
+  const project = cur;
+  if (!project) return false;
   closeExplorerMenu();
   const request = ++directoryRequest;
-  const project = cur;
+  const ul = $("files");
+  const scrollTop = preserveFilter ? ul.scrollTop : 0;
+  const treeMode = !!project.remote || explorerMode() === "tree";
+  if (treeMode || tree) ul.replaceChildren();
   tree?.dispose();
   tree = null;
-  const treeMode = !!project?.remote || explorerMode() === "tree";
-  const ul = $("files");
-  delete ul.dataset.dropDirectory;
+  delete ul.dataset.loadError;
+  ul.setAttribute("aria-busy", "true");
   ul.setAttribute("role", treeMode ? "tree" : "list");
   ul.setAttribute("aria-label", treeMode ? "工程文件树" : "目录文件列表");
-  const filter = $<HTMLInputElement>("file-filter");
-  if (!preserveFilter) filter.value = "";
-  filter.placeholder = treeMode ? "筛选已加载的文件…" : "筛选当前目录…";
-  if (treeMode && project) {
-    path = project.path;
-    cwd = path;
-    $("cwd").textContent = path;
-    $("cwd").title = `${path}\n工程文件树 · 点击刷新`;
-    ul.replaceChildren();
-    ul.dataset.dropDirectory = path;
-    explorerMessage(project.remote ? "正在读取远端文件树…" : "");
+  if (!preserveFilter) project.filter = fileFilter.value = "";
+  explorerMessage("");
+  const openEntry = (file: string, alt: boolean) => { if (alt) void insertPath(file); else void openFile(file, project); };
+  if (treeMode) {
+    path = cwd = project.path;
     let expanded = expandedDirectories.get(project);
     if (!expanded) { expanded = new Set(); expandedDirectories.set(project, expanded); }
-    const currentTree = new FileTree(ul, expanded,
-      (file, alt) => { if (alt) void insertPath(file); else void openFile(file, project); },
-      message => explorerMessage(message, true), project.remote);
-    tree = currentTree;
-    currentTree.setFilter(filter.value);
-    try {
-      await currentTree.load(path);
-      if (tree === currentTree && project.remote && $("explorer-message").textContent === "正在读取远端文件树…") explorerMessage("");
-    }
-    catch (error) { if (request === directoryRequest && cur === project) explorerMessage(`无法读取目录：${error}`, true); }
-    return;
+    tree = new FileTree(ul, expanded, openEntry, message => explorerMessage(message, true), project.remote);
+    tree.setFilter(fileFilter.value);
   }
-  let entries: Entry[];
-  try { entries = await invoke<Entry[]>("list_dir", { path }); }
-  catch (error) { if (request === directoryRequest && cur === project) explorerMessage(`无法读取目录：${error}`, true); return; }
-  if (request !== directoryRequest || cur !== project) return;
-  explorerMessage("");
-  cwd = path;
-  if (project) { project.dir = path; save(); }
-  $("cwd").textContent = path;
-  $("cwd").title = `${path}\n点击返回工程目录`;
-  ul.replaceChildren();
-  ul.dataset.dropDirectory = path;
-  const up = document.createElement("li");
-  up.textContent = "..";
-  up.className = "dir";
-  up.dataset.path = parent(path);
-  up.dataset.dir = "true";
-  up.onclick = () => void loadDir(parent(path));
-  ul.append(up);
-  for (const e of entries) {
-    const li = document.createElement("li");
-    li.textContent = (e.dir ? "▸ " : "  ") + e.name;
-    if (e.dir) li.className = "dir";
-    li.dataset.name = e.name.toLowerCase();
-    li.hidden = !li.dataset.name.includes(filter.value.trim().toLowerCase());
-    li.dataset.path = join(path, e.name);
-    li.dataset.dir = String(e.dir);
-    li.title = `${e.name}${e.dir ? "" : "\n点击打开 · Alt+点击插入路径到终端"}`;
-    li.tabIndex = 0;
-    const activate = (alt: boolean) => e.dir ? void loadDir(join(path, e.name)) : alt ? void insertPath(join(path, e.name)) : void openFile(join(path, e.name));
-    li.onclick = event => activate(event.altKey);
-    li.onkeydown = event => { if (event.key === "Enter") { event.preventDefault(); activate(event.altKey); } };
-    ul.append(li);
+  updateExplorerControls();
+  try {
+    if (tree) await tree.load(path);
+    else {
+      const entries = await invoke<Entry[]>("list_dir", { path });
+      if (request !== directoryRequest) return false;
+      cwd = project.dir = path;
+      renderList(ul, path, entries, dir => void loadDir(dir), openEntry);
+      filterList(ul, fileFilter.value.trim().toLowerCase());
+      save();
+    }
+    if (request !== directoryRequest) return false;
+    ul.dataset.dropDirectory = path;
+    ul.scrollTop = scrollTop;
+    return true;
+  } catch (error) {
+    if (request !== directoryRequest) return false;
+    if (!tree && !ul.children.length && path !== project.path) {
+      if (await loadDir(project.path)) explorerMessage(`无法读取 ${path}，已返回工程目录。${error}`, true);
+      return false;
+    }
+    if (!ul.children.length) ul.dataset.loadError = "true";
+    explorerMessage(`无法读取目录：${error}`, true);
+    if (!tree) filterList(ul, fileFilter.value.trim().toLowerCase());
+    return false;
+  } finally {
+    if (request === directoryRequest) {
+      ul.removeAttribute("aria-busy");
+      updateExplorerControls();
+    }
   }
 }
-$("file-filter").oninput = () => {
-  const filter = $<HTMLInputElement>("file-filter").value.trim().toLowerCase();
-  if (tree) { tree.setFilter(filter); return; }
-  for (const li of $("files").children) (li as HTMLElement).hidden = !!(li as HTMLElement).dataset.name && !(li as HTMLElement).dataset.name!.includes(filter);
-};
 async function copyDroppedFiles(paths: string[], directory: string) {
   const project = cur;
   if (!project) return;
@@ -842,7 +987,7 @@ async function copyDroppedFiles(paths: string[], directory: string) {
   const copied = paths.length - failures.length;
   if (copied) {
     if (tree && directory !== view) expandedDirectories.get(project)?.add(directory);
-    await loadDir(view, true);
+    if (!await loadDir(view, true)) return;
   }
   if (cur === project && cwd === view) {
     const details = failures.length ? `。${failures.length} 项未复制：${failures.join("、")}` : "";
@@ -854,7 +999,7 @@ let highlightedDropTarget: HTMLElement | null = null;
 void getCurrentWebview().onDragDropEvent(({ payload }) => {
   highlightedDropTarget?.classList.remove("drop-target");
   highlightedDropTarget = null;
-  if (payload.type === "leave" || !cur || !cwd || $("files").dataset.dropDirectory !== cwd) return;
+  if (payload.type === "leave" || !cur || !cwd || $("files").hasAttribute("aria-busy") || $("files").dataset.dropDirectory !== cwd) return;
   const { x, y } = payload.position;
   const hit = document.elementFromPoint(x / window.devicePixelRatio, y / window.devicePixelRatio);
   if (!hit?.closest("#files, #cwd")) return;
@@ -876,8 +1021,10 @@ async function revealInExplorer(path: string) {
 async function pickFile() {
   const project = cur;
   if (!project || project.remote) return;
-  const path = await open({ directory: false, multiple: false, defaultPath: cwd || project.path, title: "打开文件" });
-  if (typeof path === "string" && projects.includes(project)) await openFile(path, project);
+  try {
+    const path = await open({ directory: false, multiple: false, defaultPath: cwd || project.path, title: "打开文件" });
+    if (typeof path === "string" && projects.includes(project)) await openFile(path, project);
+  } catch (error) { explorerMessage(`无法选择文件：${error}`, true); }
 }
 
 let explorerMenu: HTMLElement | null = null;
@@ -917,13 +1064,13 @@ function showExplorerMenu(event: MouseEvent) {
   };
   if (row) action(directory ? tree ? tree.isExpanded(path) ? "折叠目录" : "展开目录" : "进入目录" : "打开文件",
     () => directory ? tree ? tree.toggle(path) : loadDir(path) : openFile(path));
-  action("插入路径到终端", () => insertPath(path), !!cur.active && cur.active.kind !== "file");
+  action("插入路径到终端", () => insertPath(path), !!cur.active && cur.active.kind !== "file" && !cur.active.ended);
   if (!cur.remote) {
     action(directory ? "在资源管理器中打开" : "在资源管理器中定位", () => revealInExplorer(path));
     action("选择文件打开…", pickFile);
   }
   menu.append(document.createElement("hr"));
-  action("刷新", () => loadDir(currentDir));
+  action("刷新", () => loadDir(currentDir, true));
   if (!tree) action("上一级目录", () => loadDir(parent(currentDir)), parent(currentDir) !== currentDir);
   menu.onkeydown = key => {
     const buttons = [...menu.querySelectorAll<HTMLButtonElement>("button:not(:disabled)")];
@@ -961,6 +1108,7 @@ window.addEventListener("blur", () => closeExplorerMenu());
 async function insertPath(p: string) {
   const t = cur?.active;
   if (!t || t.kind === "file") { explorerMessage("请先选择一个终端标签，再用 Alt+点击插入路径。"); return; }
+  if (t.ended) { explorerMessage("终端已退出，请先新建终端。"); return; }
   const terminal = wslLocation(t.dir);
   const file = wslLocation(p);
   if (terminal && file && terminal.distribution.toLowerCase() === file.distribution.toLowerCase()) p = file.path;
@@ -1079,12 +1227,5 @@ void getCurrentWindow().onCloseRequested(async event => {
 window.addEventListener("beforeunload", event => {
   if (projects.some(p => fileEditors(p.tabs).some(editor => editor.dirty || editor.busy))) event.preventDefault();
 });
-initDashboard(async () => {
-  for (const p of projects) {
-    for (const tab of [...p.tabs]) if (tab.kind !== "file") {
-      await tab.ready.catch(() => {});
-      await invoke("pty_close", { id: tab.id });
-    }
-  }
-}, prepareToClose);
+initDashboard(prepareToClose);
 void start();

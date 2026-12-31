@@ -1,8 +1,8 @@
+import type { Entry } from "./file-list";
+import { join } from "./paths";
 import { invoke } from "@tauri-apps/api/core";
 
-interface Entry { name: string; dir: boolean }
 interface Node extends Entry { path: string; parent?: Node; children?: Node[]; loading?: boolean }
-const join = (path: string, name: string) => path.replace(/[\\/]$/, "") + (path.includes("\\") ? "\\" : "/") + name;
 
 export class FileTree {
   private roots: Node[] = [];
@@ -10,6 +10,8 @@ export class FileTree {
   private disposed = false;
   private filter = "";
   private selected = "";
+  private revealed = new Set<string>();
+  private filterToggles = new Map<string, boolean>();
 
   constructor(
     private host: HTMLElement,
@@ -20,7 +22,9 @@ export class FileTree {
   ) {}
 
   dispose() { this.disposed = true; }
-  isExpanded(path: string) { return this.expanded.has(path); }
+  isExpanded(path: string) {
+    return this.filterToggles.get(path) ?? (this.revealed.has(path) || this.expanded.has(path));
+  }
   async load(path: string) {
     this.roots = await this.read(path);
     if (this.disposed) return;
@@ -31,7 +35,7 @@ export class FileTree {
     const entries = await invoke<Entry[]>(this.remote ? "remote_list" : "list_dir", { remote: this.remote, path });
     if (this.disposed) return [];
     return entries.map(entry => {
-      const node = { ...entry, path: this.remote ? path.replace(/\/$/, "") + "/" + entry.name : join(path, entry.name), parent };
+      const node = { ...entry, path: join(path, entry.name), parent };
       this.nodes.set(node.path, node);
       return node;
     });
@@ -39,21 +43,22 @@ export class FileTree {
   private async restore(nodes: Node[]) {
     for (const node of nodes) {
       if (this.disposed) return;
-      if (node.dir && this.expanded.has(node.path)) await this.expand(node);
+      if (node.dir && !node.children && this.expanded.has(node.path)) await this.expand(node);
     }
   }
   private async expand(node: Node) {
-    if (node.loading) return;
-    this.expanded.add(node.path);
-    if (node.children) { this.render(); return; }
+    if (node.loading) { this.render(); return; }
+    if (node.children) { this.render(); await this.restore(node.children); return; }
     node.loading = true;
     this.render();
     try {
       node.children = await this.read(node.path, node);
-      if (!this.disposed && this.expanded.has(node.path)) await this.restore(node.children);
+      if (!this.disposed && this.isExpanded(node.path)) await this.restore(node.children);
     } catch (error) {
+      if (this.disposed) return;
       this.expanded.delete(node.path);
-      if (!this.disposed) this.error(`无法读取 ${node.name}：${error}`);
+      this.filterToggles.delete(node.path);
+      this.error(`无法读取 ${node.name}：${error}`);
     } finally {
       node.loading = false;
       if (!this.disposed) this.render();
@@ -63,20 +68,39 @@ export class FileTree {
     const node = this.nodes.get(path);
     if (!node?.dir) return;
     this.selected = path;
-    if (this.expanded.has(path)) { this.expanded.delete(path); this.render(); }
-    else await this.expand(node);
+    const expand = !this.isExpanded(path);
+    if (this.filter) this.filterToggles.set(path, expand);
+    else if (expand) this.expanded.add(path);
+    else this.expanded.delete(path);
+    if (expand) await this.expand(node);
+    else this.render();
   }
-  setFilter(value: string) { this.filter = value.trim().toLowerCase(); this.render(); }
+  setFilter(value: string) {
+    this.filter = value.trim().toLowerCase();
+    this.filterToggles.clear();
+    this.render();
+  }
   private render() {
     if (this.disposed) return;
     const focusPath = this.host.contains(document.activeElement) ? (document.activeElement as HTMLElement).dataset.path : undefined;
-    const matches = (node: Node): boolean => !this.filter || node.name.toLowerCase().includes(this.filter) || !!node.children?.some(matches);
+    // Reveal ancestors of loaded matches without changing the project's expansion state.
+    this.revealed.clear();
+    const matches = new Set<Node>();
+    if (this.filter) {
+      for (const node of this.nodes.values()) {
+        if (!node.name.toLowerCase().includes(this.filter)) continue;
+        matches.add(node);
+        for (let parent = node.parent; parent && !this.revealed.has(parent.path); parent = parent.parent) {
+          this.revealed.add(parent.path);
+        }
+      }
+    }
     const rows: HTMLElement[] = [];
     const visit = (nodes: Node[], depth: number) => {
-      const visible = nodes.filter(matches);
+      const visible = this.filter ? nodes.filter(node => matches.has(node) || this.revealed.has(node.path)) : nodes;
       visible.forEach((node, index) => {
         const row = document.createElement("li");
-        const expanded = this.expanded.has(node.path);
+        const expanded = this.isExpanded(node.path);
         row.className = `tree-row${node.dir ? " dir" : ""}${node.path === this.selected ? " sel" : ""}`;
         row.style.paddingLeft = `${8 + depth * 16}px`;
         row.dataset.path = node.path;
@@ -107,6 +131,7 @@ export class FileTree {
         };
         row.onclick = event => activate(event.altKey);
         row.onkeydown = event => {
+          if (event.isComposing || event.keyCode === 229) return;
           if (event.key === "Enter" || event.key === " ") { event.preventDefault(); activate(event.altKey); return; }
           let target: HTMLElement | undefined;
           const current = rows.indexOf(row);
@@ -116,7 +141,7 @@ export class FileTree {
           else if (event.key === "End") target = rows.at(-1);
           else if (event.key === "ArrowRight") {
             if (node.dir && !expanded) void this.toggle(node.path);
-            else if (node.children?.length) target = rows[current + 1];
+            else if (rows[current + 1]?.dataset.parent === node.path) target = rows[current + 1];
           } else if (event.key === "ArrowLeft") {
             if (node.dir && expanded) void this.toggle(node.path);
             else target = rows.find(row => row.dataset.path === node.parent?.path);

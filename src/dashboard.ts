@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { getVersion } from "@tauri-apps/api/app";
 import { ask } from "@tauri-apps/plugin-dialog";
-import { check, type Update } from "@tauri-apps/plugin-updater";
+import { Update } from "@tauri-apps/plugin-updater";
 
 interface Route {
   id: number; time: string; agent: string; session: string; folder: string;
@@ -47,7 +47,7 @@ function stages() {
   return el;
 }
 
-export function initDashboard(closeTerminals: () => Promise<void>, prepareToClose: () => Promise<boolean> = async () => true) {
+export function initDashboard(prepareToClose: () => Promise<boolean>) {
   let fetching = false;
   let updateBusy = false;
   let pending: Update | null = null;
@@ -135,31 +135,34 @@ export function initDashboard(closeTerminals: () => Promise<void>, prepareToClos
       const version = await getVersion();
       label.textContent = `v${version}${import.meta.env.DEV ? " · 开发版本" : ""}`;
       if (import.meta.env.DEV) return;
-      pending = await check();
+      const info = await invoke<ConstructorParameters<typeof Update>[0] | null>("check_app_update");
+      const next = info ? new Update(info) : null;
+      if (updateBusy) { await next?.close(); return; }
+      const previous = pending;
+      pending = next;
+      await previous?.close();
       button.hidden = !pending;
       if (pending) label.textContent = `v${version} → v${pending.version}`;
     } catch (error) { label.title = `检查更新失败：${error}`; }
   }
   $("update-app").onclick = async () => {
     if (updateBusy || !pending) return;
-    if (!(await ask(`更新到 v${pending.version} 会重启 tcli，结束所有已打开的终端。工程列表会保留，但终端中的运行任务不会恢复。现在更新？`, { title: "更新 tcli", kind: "warning" }))) return;
+    const update = pending;
     updateBusy = true;
     const button = $("update-app") as HTMLButtonElement;
     button.disabled = true;
-    button.textContent = "正在下载…";
     try {
-      await pending.download();
-      if (!(await prepareToClose())) {
-        button.disabled = false;
-        button.textContent = "更新并重启";
-        updateBusy = false;
-        return;
-      }
+      if (!(await ask(`更新到 v${update.version} 会重启 tcli，结束所有已打开的终端。工程列表会保留，但终端中的运行任务不会恢复。现在更新？`, { title: "更新 tcli", kind: "warning" }))) return;
+      button.textContent = "正在下载…";
+      await update.download();
+      if (!(await prepareToClose())) return;
       button.textContent = "正在安装…";
-      await closeTerminals();
-      await pending.install();
+      await update.install();
     } catch (error) {
-      $("build-mode").textContent = `更新失败：${error}`;
+      const message = `更新失败：${error}`;
+      $("build-mode").textContent = message;
+      $("build-mode").title = message;
+    } finally {
       button.disabled = false;
       button.textContent = "更新并重启";
       updateBusy = false;
